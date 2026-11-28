@@ -142,6 +142,7 @@ fn table_membership_keeps_function_arguments_in_order() {
             ("x IN F(2, 1)", "x IN f(2, 1)"),
             ("x IN F('a', NULL)", "x IN f('a', NULL)"),
             ("x IN F(x IN items)", "x IN f((x IN items))"),
+            ("x IN F(Name => A)", "x IN f(name => a)"),
         ],
     );
 }
@@ -150,7 +151,7 @@ fn table_membership_keeps_function_arguments_in_order() {
 fn table_membership_refuses_non_expression_arguments() {
     assert_unsupported(
         &SQLiteDialect {},
-        &["x IN f(*)", "x IN f(t.*)", "x IN f(name => a)"],
+        &["x IN f(*)", "x IN f(t.*)", "x IN f(name => *)"],
     );
 }
 
@@ -1193,9 +1194,48 @@ fn aggregate_and_window_calls_are_refused() {
             "sum(x) FILTER (WHERE y) > 1",
             "rank() OVER () = 1",
             "string_agg(x, ',' ORDER BY x) = 'a'",
-            "f(name => x) = 1",
         ],
     );
+}
+
+#[test]
+fn named_call_arguments_keep_their_order_and_take_the_arrow() {
+    assert_canonical(
+        &PostgreSqlDialect {},
+        &[
+            (
+                "current_setting(setting_name => 'a', missing_ok => true)",
+                "current_setting(setting_name => 'a', missing_ok => true)",
+            ),
+            (
+                "current_setting(Missing_Ok := true, \"setting_name\" := 'a')",
+                "current_setting(missing_ok => true, setting_name => 'a')",
+            ),
+            (
+                "f(1, \"Weight\" => x = 1) = 1",
+                "(1 = f(1, \"Weight\" => (1 = x)))",
+            ),
+        ],
+    );
+    assert_canonical(
+        &DuckDbDialect {},
+        &[("f(a = 1, b := 2)", "f(a => 1, b => 2)")],
+    );
+}
+
+#[test]
+fn call_arguments_that_are_not_named_parameters_are_refused() {
+    assert_unsupported(
+        &PostgreSqlDialect {},
+        &[
+            "json_object('k' VALUE 1) IS NULL",
+            "f(k VALUE 1)",
+            "f(1 => 2)",
+            "f(a.b => 2)",
+            "XMLPARSE(DOCUMENT x) IS NULL",
+        ],
+    );
+    assert_unsupported(&MsSqlDialect {}, &["f(a : 1) = 1"]);
 }
 
 #[test]

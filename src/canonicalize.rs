@@ -9,9 +9,10 @@ use seahash::SeaHasher;
 use sqlparser::ast::{
     AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CastKind, CeilFloorKind, CharacterLength,
     DataType, DateTimeField, Distinct, ExactNumberInfo, Expr, ExtractSyntax, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, Interval, LimitClause,
-    ObjectName, Query, Select, SelectItem, SelectModifiers, SetExpr, Statement, Subscript,
-    TableAlias, TableFactor, TableInheritance, TimezoneInfo, UnaryOperator, Value,
+    FunctionArgExpr, FunctionArgOperator, FunctionArguments, GroupByExpr, Ident, InTarget,
+    Interval, LimitClause, ObjectName, Query, Select, SelectItem, SelectModifiers, SetExpr,
+    Statement, Subscript, TableAlias, TableFactor, TableInheritance, TimezoneInfo, UnaryOperator,
+    Value,
 };
 use sqlparser::dialect::{AnsiDialect, Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::keywords::ALL_KEYWORDS;
@@ -682,7 +683,7 @@ fn normalize_expr_inner(
                     );
                     if let Some(args) = args {
                         text.push('(');
-                        append_function_args(&mut text, args, depth, context)?;
+                        append_function_args(&mut text, args, None, depth, context)?;
                         text.push(')');
                     }
                     text
@@ -826,7 +827,7 @@ fn normalize_expr_inner(
                 "JSON path access is not supported".to_string(),
             ));
         }
-        Expr::Function(function) => function_text(function, depth, context)?,
+        Expr::Function(function) => function_text(expr, function, depth, context)?,
         // `x::T` and `CAST(x AS T)` are one cast, and every dialect reads the `CAST` spelling.
         // Databricks `x?::T` is likewise one with `TRY_CAST(x AS T)`.
         Expr::Cast {
@@ -1797,7 +1798,10 @@ fn subquery_text(
 }
 
 /// Spells a plain call, refusing the aggregate and window forms no `WHERE` clause can hold.
+///
+/// `call` is the expression holding `function`, the occurrence a semantic context proves.
 fn function_text(
+    call: &Expr,
     function: &Function,
     depth: usize,
     context: &RenderContext<'_>,
@@ -1832,30 +1836,92 @@ fn function_text(
             if list.duplicate_treatment.is_some() || !list.clauses.is_empty() {
                 return Err(unsupported());
             }
+            let conversions = match context
+                .evidence()
+                .map(|evidence| evidence.call_coercions(call))
+                .transpose()?
+                .flatten()
+            {
+                Some(proof) if proof.arguments.len() != list.args.len() => {
+                    return Err(CanonicalizeError::Unsupported(
+                        "A call proof must hold one conversion per written argument".to_string(),
+                    ));
+                }
+                proof => proof.map(|proof| proof.arguments),
+            };
             let mut text = name;
             text.push('(');
-            append_function_args(&mut text, &list.args, depth, context)?;
+            append_function_args(&mut text, &list.args, conversions, depth, context)?;
             text.push(')');
             Ok(text)
         }
     }
 }
 
-/// Encloses predicate arguments so they cannot read back as special call syntax.
+/// Spells call arguments in written order, each under its proved conversion when `conversions`
+/// holds one per argument, and a named argument as `name => value`.
+///
+/// Every value is enclosed so it cannot read back as special call syntax.
 fn append_function_args(
     text: &mut String,
     args: &[FunctionArg],
+    conversions: Option<&[Option<Conversion<'_>>]>,
     depth: usize,
     context: &RenderContext<'_>,
 ) -> Result<(), CanonicalizeError> {
     for (index, arg) in args.iter().enumerate() {
-        let FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)) = arg else {
-            return Err(refused("a named or wildcard function argument"));
+        let (name, value) = match arg {
+            FunctionArg::Unnamed(value) => (None, value),
+            FunctionArg::Named {
+                name,
+                arg,
+                operator,
+            }
+            | FunctionArg::ExprNamed {
+                name: Expr::Identifier(name),
+                arg,
+                operator,
+            } => {
+                // `VALUE` pairs a key with a value and a bare space precedes a keyword
+                // argument, so neither names a parameter.
+                if matches!(
+                    operator,
+                    FunctionArgOperator::Value | FunctionArgOperator::Space
+                ) {
+                    return Err(refused("a function argument that names no parameter"));
+                }
+                if !context
+                    .canonicalizer
+                    .dialect
+                    .supports_named_fn_args_with_rarrow_operator()
+                {
+                    return Err(refused("a named argument where `=>` does not read back"));
+                }
+                (Some(name), arg)
+            }
+            FunctionArg::ExprNamed { .. } => {
+                return Err(refused("a function argument named by an expression"));
+            }
+        };
+        let FunctionArgExpr::Expr(value) = value else {
+            return Err(refused("a wildcard function argument"));
         };
         if index > 0 {
             text.push_str(", ");
         }
-        text.push_str(&normalize_expr_inner(arg, depth + 1, true, context)?);
+        if let Some(name) = name {
+            text.push_str(&identifier_text(
+                name,
+                context.canonicalizer.folding,
+                NamePlace::Operand,
+                context,
+            )?);
+            text.push_str(" => ");
+        }
+        let conversion = conversions.and_then(|conversions| conversions[index]);
+        text.push_str(&coerced_operand_text(
+            value, conversion, true, depth, context,
+        )?);
     }
     Ok(())
 }

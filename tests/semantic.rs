@@ -7,9 +7,9 @@ use sqlparser::ast::{
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser_canonicalize::{
-    ArrayCoercions, CanonicalizeError, Canonicalizer, Conversion, MembershipCoercions,
-    MembershipElement, OperatorCoercions, PatternCoercions, QuantifiedCoercions,
-    QuantifiedElements, RangeCoercions, SemanticContext, hash_canonical,
+    ArrayCoercions, CallCoercions, CanonicalizeError, Canonicalizer, Conversion,
+    MembershipCoercions, MembershipElement, OperatorCoercions, PatternCoercions,
+    QuantifiedCoercions, QuantifiedElements, RangeCoercions, SemanticContext, hash_canonical,
 };
 
 struct Evidence<'a> {
@@ -20,6 +20,7 @@ struct Evidence<'a> {
     patterns: Vec<(&'a Expr, PatternCoercions<'a>)>,
     ranges: Vec<(&'a Expr, RangeCoercions<'a>)>,
     quantified: Vec<(&'a Expr, QuantifiedCoercions<'a>)>,
+    calls: Vec<(&'a Expr, CallCoercions<'a>)>,
     strict: bool,
 }
 
@@ -33,6 +34,7 @@ impl<'a> Evidence<'a> {
             patterns: Vec::new(),
             ranges: Vec::new(),
             quantified: Vec::new(),
+            calls: Vec::new(),
             strict: false,
         }
     }
@@ -156,6 +158,25 @@ impl SemanticContext for Evidence<'_> {
         }
         Ok(None)
     }
+
+    fn call_coercions(
+        &self,
+        occurrence: &Expr,
+    ) -> Result<Option<CallCoercions<'_>>, CanonicalizeError> {
+        if let Some((_, call)) = self
+            .calls
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            return Ok(Some(*call));
+        }
+        if self.strict {
+            return Err(CanonicalizeError::Unsupported(
+                "foreign call occurrence".into(),
+            ));
+        }
+        Ok(None)
+    }
 }
 
 fn parse(sql: &str) -> Expr {
@@ -234,6 +255,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
+        calls: vec![(operands(&source).0, CallCoercions { arguments: &[None] })],
         strict: true,
     };
     let catalog_context = Evidence {
@@ -250,6 +272,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
+        calls: vec![(operands(&catalog).0, CallCoercions { arguments: &[None] })],
         strict: true,
     };
     let source = normalize(&source_context).unwrap();
@@ -1431,6 +1454,10 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
+        calls: vec![(
+            projection(source_query),
+            CallCoercions { arguments: &[None] },
+        )],
         strict: true,
     };
     let catalog_context = Evidence {
@@ -1453,6 +1480,10 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
+        calls: vec![(
+            projection(catalog_query),
+            CallCoercions { arguments: &[None] },
+        )],
         strict: true,
     };
     let source = normalize(&source_context).unwrap();
@@ -1590,6 +1621,7 @@ fn provider_errors_are_not_silently_treated_as_missing_proofs() {
         ("weight > 0", "foreign operator occurrence"),
         ("weight IN (1, 2)", "foreign membership occurrence"),
         ("weight = ANY (ARRAY[1])", "foreign quantified occurrence"),
+        ("current_setting('a')", "foreign call occurrence"),
     ] {
         let root = parse(sql);
         let context = Evidence {
@@ -1600,6 +1632,83 @@ fn provider_errors_are_not_silently_treated_as_missing_proofs() {
             normalize(&context),
             Err(CanonicalizeError::Unsupported(error.into()))
         );
+    }
+}
+
+/// Returns the operand of a cast, under the parentheses PostgreSQL writes around it.
+fn cast_operand(expr: &Expr) -> &Expr {
+    let Expr::Cast { expr, .. } = expr else {
+        panic!("expected cast")
+    };
+    match expr.as_ref() {
+        Expr::Nested(inner) => inner,
+        operand => operand,
+    }
+}
+
+#[test]
+fn proved_call_arguments_match_their_deparse() {
+    let text = data_type("TEXT");
+    let proof = [Some(Conversion::Cast(&text)), None];
+    let positional =
+        "(owner_uuid = CAST(current_setting(CAST('app.user_id' AS TEXT), true) AS UUID))";
+    let named = "(owner_uuid = CAST(current_setting(setting_name => CAST('app.user_id' AS TEXT), missing_ok => true) AS UUID))";
+    for (declared, deparsed, canonical) in [
+        (
+            "owner_uuid = current_setting('app.user_id', true)::uuid",
+            "(owner_uuid = (current_setting('app.user_id'::text, true))::uuid)",
+            positional,
+        ),
+        (
+            "owner_uuid = current_setting(setting_name => 'app.user_id', missing_ok => true)::uuid",
+            "(owner_uuid = (current_setting(setting_name => 'app.user_id'::text, missing_ok => true))::uuid)",
+            named,
+        ),
+        (
+            "owner_uuid = current_setting(Setting_Name := 'app.user_id', \"missing_ok\" := true)::uuid",
+            "(owner_uuid = (current_setting(setting_name => 'app.user_id'::text, missing_ok => true))::uuid)",
+            named,
+        ),
+    ] {
+        let declared = parse(declared);
+        let context = Evidence {
+            calls: vec![(
+                cast_operand(operands(&declared).1),
+                CallCoercions { arguments: &proof },
+            )],
+            ..Evidence::empty(&declared)
+        };
+        let declared = normalize(&context).unwrap();
+        assert_eq!(declared, canonical);
+        let deparsed = parse(deparsed);
+        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    }
+}
+
+#[test]
+fn a_proved_literal_argument_takes_the_constant_it_becomes() {
+    let declared = parse("make_interval(days => '7')");
+    let seven = parse("7");
+    let proof = [Some(Conversion::Constant(&seven))];
+    let context = Evidence {
+        calls: vec![(&declared, CallCoercions { arguments: &proof })],
+        ..Evidence::empty(&declared)
+    };
+    assert_eq!(normalize(&context).unwrap(), "make_interval(days => 7)");
+}
+
+#[test]
+fn a_call_proof_must_hold_one_conversion_per_written_argument() {
+    let root = parse("current_setting('app.user_id', true)");
+    for proof in [&[None][..], &[None, None, None]] {
+        let context = Evidence {
+            calls: vec![(&root, CallCoercions { arguments: proof })],
+            ..Evidence::empty(&root)
+        };
+        assert!(matches!(
+            normalize(&context),
+            Err(CanonicalizeError::Unsupported(_))
+        ));
     }
 }
 

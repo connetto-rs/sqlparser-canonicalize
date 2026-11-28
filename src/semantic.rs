@@ -125,6 +125,17 @@ pub struct QuantifiedCoercions<'a> {
     pub array: Option<Conversion<'a>>,
 }
 
+/// Proved conversions of a plain function call's arguments, applied where PostgreSQL applies them.
+///
+/// The call keeps its name, its written arguments in their written order and its named
+/// notation, because PostgreSQL stores them so and fills default arguments only when it plans
+/// the call. A named argument is spelled `name => value`, the spelling PostgreSQL writes back.
+#[derive(Clone, Copy, Debug)]
+pub struct CallCoercions<'a> {
+    /// One conversion per written argument, in written order.
+    pub arguments: &'a [Option<Conversion<'a>>],
+}
+
 /// Authorizes semantic rendering operations on exact occurrences in one immutable expression.
 ///
 /// Implementations own the semantic proof, including resolved operation and conversion identities,
@@ -208,4 +219,19 @@ pub trait SemanticContext {
         &self,
         occurrence: &Expr,
     ) -> Result<Option<QuantifiedCoercions<'_>>, CanonicalizeError>;
+
+    /// Returns the proved conversions of a call's arguments, asked for every plain function
+    /// call with an argument list.
+    ///
+    /// Every conversion is bound by the same proof obligations as
+    /// [`operator_coercions`](Self::operator_coercions), and the proof must hold one entry per
+    /// written argument. `None` keeps the arguments as written. A call the server reads as a
+    /// cast, or one collecting `VARIADIC` arguments into an array, has no proof here.
+    ///
+    /// # Errors
+    /// Returns an error for a foreign occurrence or unavailable required proof.
+    fn call_coercions(
+        &self,
+        occurrence: &Expr,
+    ) -> Result<Option<CallCoercions<'_>>, CanonicalizeError>;
 }
