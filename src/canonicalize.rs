@@ -827,6 +827,7 @@ fn normalize_expr_inner(
         }
         Expr::Function(function) => function_text(function, depth, context)?,
         // `x::T` and `CAST(x AS T)` are one cast, and every dialect reads the `CAST` spelling.
+        // Databricks `x?::T` is likewise one with `TRY_CAST(x AS T)`.
         Expr::Cast {
             kind,
             expr,
@@ -840,7 +841,7 @@ fn normalize_expr_inner(
             }
             let keyword = match kind {
                 CastKind::Cast | CastKind::DoubleColon => "CAST",
-                CastKind::TryCast => "TRY_CAST",
+                CastKind::TryCast | CastKind::QuestionDoubleColon => "TRY_CAST",
                 CastKind::SafeCast => "SAFE_CAST",
             };
             let expr = normalize_expr_inner(expr, depth + 1, false, context)?;

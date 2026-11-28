@@ -714,8 +714,8 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sqlparser"
-version = "0.63.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#6e4b13ddda8e18d188dccbb6c003e7683552727b"
+version = "0.64.0"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#ca4383ffe1f822583d837ee5c3d0977198887d40"
 dependencies = [
  "log",
  "recursive",

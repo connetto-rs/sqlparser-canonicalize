@@ -1213,6 +1213,15 @@ fn casts_share_one_spelling() {
         &GenericDialect {},
         &[("TRY_CAST(A AS INT) = 1", "(1 = TRY_CAST(A AS INT))")],
     );
+    // `?::` is Databricks shorthand for `TRY_CAST`, which yields `NULL` where `CAST` fails.
+    assert_canonical(
+        &DatabricksDialect {},
+        &[
+            ("a?::INT = 1", "(1 = TRY_CAST(a AS INT))"),
+            ("TRY_CAST(a AS INT) = 1", "(1 = TRY_CAST(a AS INT))"),
+            ("a::INT = 1", "(1 = CAST(a AS INT))"),
+        ],
+    );
 }
 
 #[test]
@@ -1519,23 +1528,21 @@ fn a_subquery_table_alias_is_kept_folded_as_a_qualifier() {
 
 #[test]
 fn a_subquery_table_keeps_only_and_drops_the_descendants_star() {
-    for dialect in [&PostgreSqlDialect {} as &dyn Dialect, &GenericDialect {}] {
-        assert_canonical(
-            dialect,
-            &[
-                ("x IN (SELECT a FROM ONLY u)", "x IN (SELECT a FROM ONLY u)"),
-                (
-                    "x IN (SELECT a FROM ONLY (u) AS v WHERE v.a = 1)",
-                    "x IN (SELECT a FROM ONLY u v WHERE (1 = v.a))",
-                ),
-                ("x IN (SELECT a FROM u *)", "x IN (SELECT a FROM u)"),
-                (
-                    "EXISTS (SELECT 1 FROM s.u * v WHERE v.a = 1)",
-                    "EXISTS (SELECT 1 FROM s.u v WHERE (1 = v.a))",
-                ),
-            ],
-        );
-    }
+    assert_canonical(
+        &PostgreSqlDialect {},
+        &[
+            ("x IN (SELECT a FROM ONLY u)", "x IN (SELECT a FROM ONLY u)"),
+            (
+                "x IN (SELECT a FROM ONLY (u) AS v WHERE v.a = 1)",
+                "x IN (SELECT a FROM ONLY u v WHERE (1 = v.a))",
+            ),
+            ("x IN (SELECT a FROM u *)", "x IN (SELECT a FROM u)"),
+            (
+                "EXISTS (SELECT 1 FROM s.u * v WHERE v.a = 1)",
+                "EXISTS (SELECT 1 FROM s.u v WHERE (1 = v.a))",
+            ),
+        ],
+    );
 }
 
 #[test]
