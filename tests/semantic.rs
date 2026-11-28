@@ -2,7 +2,7 @@ use core::ptr;
 
 use sqlparser::ast::{
     BinaryOperator, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-    InTarget, SelectItem, SetExpr,
+    InTarget, Query, SelectItem, SetExpr,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -22,6 +22,7 @@ struct Evidence<'a> {
     quantified: Vec<(&'a Expr, QuantifiedCoercions<'a>)>,
     calls: Vec<(&'a Expr, CallCoercions<'a>)>,
     casts: Vec<(&'a Expr, Option<&'a Expr>)>,
+    identities: Vec<(&'a Expr, bool)>,
     strict: bool,
 }
 
@@ -37,6 +38,7 @@ impl<'a> Evidence<'a> {
             quantified: Vec::new(),
             calls: Vec::new(),
             casts: Vec::new(),
+            identities: Vec::new(),
             strict: false,
         }
     }
@@ -195,6 +197,22 @@ impl SemanticContext for Evidence<'_> {
         }
         Ok(None)
     }
+
+    fn identity_cast(&self, occurrence: &Expr) -> Result<bool, CanonicalizeError> {
+        if let Some((_, identity)) = self
+            .identities
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            return Ok(*identity);
+        }
+        if self.strict {
+            return Err(CanonicalizeError::Unsupported(
+                "foreign identity cast occurrence".into(),
+            ));
+        }
+        Ok(false)
+    }
 }
 
 fn parse(sql: &str) -> Expr {
@@ -237,6 +255,10 @@ fn projection(expr: &Expr) -> &Expr {
     let Expr::Subquery(query) = expr else {
         panic!("expected scalar query")
     };
+    query_projection(query)
+}
+
+fn query_projection(query: &Query) -> &Expr {
     let SetExpr::Select(select) = query.body.as_ref() else {
         panic!("expected select")
     };
@@ -275,6 +297,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         quantified: Vec::new(),
         calls: vec![(operands(&source).0, CallCoercions { arguments: &[None] })],
         casts: Vec::new(),
+        identities: Vec::new(),
         strict: true,
     };
     let catalog_context = Evidence {
@@ -293,6 +316,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         quantified: Vec::new(),
         calls: vec![(operands(&catalog).0, CallCoercions { arguments: &[None] })],
         casts: vec![(operands(&catalog).1, None)],
+        identities: vec![(operands(&catalog).1, false)],
         strict: true,
     };
     let source = normalize(&source_context).unwrap();
@@ -1282,6 +1306,36 @@ fn a_proved_quantified_comparison_nested_in_a_check_keeps_the_deparsed_grouping(
     }
 }
 
+/// A strict context lists no identity answer, so this renders only when a cast PostgreSQL pushes
+/// into an `ARRAY[...]` constructor is never asked of `identity_cast`.
+#[test]
+fn a_pushed_cast_is_never_asked_as_an_identity() {
+    let declared = parse("s = ANY (ARRAY['a', 'b']::text[])");
+    let text = data_type("TEXT");
+    let to_text = Some(Conversion::Cast(&text));
+    let elements = [to_text, to_text];
+    let Expr::AnyOp { left, .. } = &declared else {
+        panic!("expected a quantified comparison")
+    };
+    let context = Evidence {
+        columns: vec![(left, reference(&["s"]))],
+        quantified: vec![(
+            &declared,
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::PushedCast(&elements),
+                array: None,
+            },
+        )],
+        strict: true,
+        ..Evidence::empty(&declared)
+    };
+    assert_eq!(
+        normalize(&context).unwrap(),
+        "s = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])"
+    );
+}
+
 #[test]
 fn inconsistent_quantified_proofs_are_refused() {
     let text = data_type("TEXT");
@@ -1522,6 +1576,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
             CallCoercions { arguments: &[None] },
         )],
         casts: Vec::new(),
+        identities: Vec::new(),
         strict: true,
     };
     let catalog_context = Evidence {
@@ -1549,6 +1604,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
             CallCoercions { arguments: &[None] },
         )],
         casts: Vec::new(),
+        identities: vec![(catalog_cast, false)],
         strict: true,
     };
     let source = normalize(&source_context).unwrap();
@@ -1688,6 +1744,7 @@ fn provider_errors_are_not_silently_treated_as_missing_proofs() {
         ("weight = ANY (ARRAY[1])", "foreign quantified occurrence"),
         ("current_setting('a', true)", "foreign call occurrence"),
         ("'7'::integer", "foreign cast occurrence"),
+        ("weight::text", "foreign identity cast occurrence"),
     ] {
         let root = parse(sql);
         let context = Evidence {
@@ -1911,11 +1968,13 @@ fn a_written_cast_folds_only_into_a_literal_or_a_chain_of_casts_over_one() {
 }
 
 /// A strict context fails every occurrence it is asked about and lists no answer for, so this
-/// renders only when the renderer leaves `TRY_CAST` and a cast over it unasked.
+/// renders only when the renderer asks `literal_cast` about neither `TRY_CAST` nor the cast over
+/// it, and asks `identity_cast` only about the cast over it.
 #[test]
 fn only_written_casts_of_literals_are_asked_for_a_constant() {
     let try_cast = parse("TRY_CAST('7' AS INTEGER)::text");
     let context = Evidence {
+        identities: vec![(&try_cast, false)],
         strict: true,
         ..Evidence::empty(&try_cast)
     };
@@ -1932,6 +1991,7 @@ fn a_cast_over_a_folded_constant_is_asked_as_a_whole_then_by_its_operand() {
     let seven = parse("7");
     let context = Evidence {
         casts: vec![(outer, None), (cast_operand(outer), Some(&seven))],
+        identities: vec![(outer, false)],
         strict: true,
         columns: vec![(operands(&declared).0, reference(&["n"]))],
         operators: vec![(
@@ -1976,4 +2036,65 @@ fn written_intervals_take_the_constants_postgresql_stores() {
         let deparsed = parse(deparsed);
         assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
     }
+}
+
+#[test]
+fn a_proved_identity_cast_matches_the_deparse_that_drops_it() {
+    let declared = parse("id IN (SELECT team_id::uuid FROM members)");
+    let Expr::In {
+        expr: id,
+        target: InTarget::Subquery(query),
+        ..
+    } = &declared
+    else {
+        panic!("expected IN subquery")
+    };
+    let cast = query_projection(query);
+    let context = Evidence {
+        columns: vec![
+            (id, reference(&["id"])),
+            (cast_operand(cast), reference(&["members", "team_id"])),
+        ],
+        identities: vec![(cast, true)],
+        strict: true,
+        ..Evidence::empty(&declared)
+    };
+    let declared = normalize(&context).unwrap();
+    assert_eq!(declared, "id IN (SELECT members.team_id FROM members)");
+    let deparsed = parse("(id IN ( SELECT members.team_id FROM members))");
+    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+}
+
+#[test]
+fn each_cast_of_a_chain_is_asked_on_its_own() {
+    for (declared, outer_identity, inner_identity, canonical) in [
+        ("j::text::uuid", false, true, "CAST(j AS UUID)"),
+        ("j::uuid::uuid", true, false, "CAST(j AS UUID)"),
+        (
+            "j::text::uuid",
+            false,
+            false,
+            "CAST(CAST(j AS TEXT) AS UUID)",
+        ),
+    ] {
+        let declared = parse(declared);
+        let inner = cast_operand(&declared);
+        let context = Evidence {
+            columns: vec![(cast_operand(inner), reference(&["j"]))],
+            identities: vec![(&declared, outer_identity), (inner, inner_identity)],
+            strict: true,
+            ..Evidence::empty(&declared)
+        };
+        assert_eq!(normalize(&context).unwrap(), canonical);
+    }
+}
+
+#[test]
+fn a_dropped_cast_keeps_its_operand_enclosed() {
+    let declared = parse("(j IS NULL)::boolean = true");
+    let context = Evidence {
+        identities: vec![(operands(&declared).0, true)],
+        ..Evidence::empty(&declared)
+    };
+    assert_eq!(normalize(&context).unwrap(), "((j IS NULL) = true)");
 }

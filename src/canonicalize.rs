@@ -452,6 +452,18 @@ fn normalize_expr_inner(
         return constant_text(constant, depth, tight_parent, context);
     }
 
+    if let Expr::Cast {
+        kind: CastKind::Cast | CastKind::DoubleColon,
+        expr: operand,
+        data_type: _,
+        format: None,
+    } = expr
+        && let Some(evidence) = context.evidence()
+        && evidence.identity_cast(expr)?
+    {
+        return normalize_expr_inner(operand, depth + 1, tight_parent, context);
+    }
+
     if let Expr::In {
         expr: subject,
         target: InTarget::List(list),

@@ -213,7 +213,7 @@ pub trait SemanticContext {
     /// Every conversion is bound by the same proof obligations as
     /// [`operator_coercions`](Self::operator_coercions). `None` keeps the comparison as
     /// written. A cast the right operand is written with is dropped only by
-    /// [`QuantifiedElements::PushedCast`].
+    /// [`QuantifiedElements::PushedCast`] or [`identity_cast`](Self::identity_cast).
     ///
     /// # Errors
     /// Returns an error for a foreign occurrence or unavailable required proof.
@@ -246,12 +246,29 @@ pub trait SemanticContext {
     /// The constant must be a literal or a chain of casts over one, proved to be the value and
     /// type the server makes of the occurrence when it reads the expression. It replaces the
     /// occurrence alone and is spelled without consulting this context. A cast over another
-    /// asked occurrence is asked as a whole first, and on `None` stays as written while its
-    /// operand is asked in turn, so `'7'::integer::bigint` can be spelled `CAST(7 AS BIGINT)` as
-    /// PostgreSQL stores it. `None` keeps the cast as written, and for a call leaves its
+    /// asked occurrence is asked as a whole first, and on `None` its operand is asked in turn, so
+    /// `'7'::integer::bigint` can be spelled `CAST(7 AS BIGINT)` as PostgreSQL stores it. `None`
+    /// leaves a cast to [`identity_cast`](Self::identity_cast), and for a call leaves its
     /// arguments to [`call_coercions`](Self::call_coercions).
     ///
     /// # Errors
     /// Returns an error for a foreign occurrence or unavailable required proof.
     fn literal_cast(&self, occurrence: &Expr) -> Result<Option<&Expr>, CanonicalizeError>;
+
+    /// Returns whether the server stores the operand of a written cast in place of the cast,
+    /// asked for every `CAST` or `::` without `FORMAT` that [`literal_cast`](Self::literal_cast)
+    /// leaves as written, except a cast that [`QuantifiedElements::PushedCast`] pushes into its
+    /// `ARRAY[...]` constructor.
+    ///
+    /// `true` spells the cast's own operand in its place, still consulting this context for the
+    /// operand, so each cast of a chain such as `team_id::text::uuid` is asked on its own. The
+    /// proof must show that the operand already has the cast's type and type modifier, keeps its
+    /// effective collation and passes no domain check, as when PostgreSQL drops `team_id::uuid`
+    /// over a `uuid` column. A cast that changes only the type modifier, such as a `varchar(10)`
+    /// column cast to `varchar`, is stored and so is no identity. `false` keeps the cast as
+    /// written.
+    ///
+    /// # Errors
+    /// Returns an error for a foreign occurrence or unavailable required proof.
+    fn identity_cast(&self, occurrence: &Expr) -> Result<bool, CanonicalizeError>;
 }
