@@ -8,8 +8,8 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser_canonicalize::{
     ArrayCoercions, CanonicalizeError, Canonicalizer, Conversion, MembershipCoercions,
-    MembershipElement, OperatorCoercions, PatternCoercions, RangeCoercions, SemanticContext,
-    hash_canonical,
+    MembershipElement, OperatorCoercions, PatternCoercions, QuantifiedCoercions,
+    QuantifiedElements, RangeCoercions, SemanticContext, hash_canonical,
 };
 
 struct Evidence<'a> {
@@ -19,6 +19,7 @@ struct Evidence<'a> {
     memberships: Vec<(&'a Expr, MembershipCoercions<'a>)>,
     patterns: Vec<(&'a Expr, PatternCoercions<'a>)>,
     ranges: Vec<(&'a Expr, RangeCoercions<'a>)>,
+    quantified: Vec<(&'a Expr, QuantifiedCoercions<'a>)>,
     strict: bool,
 }
 
@@ -31,6 +32,7 @@ impl<'a> Evidence<'a> {
             memberships: Vec::new(),
             patterns: Vec::new(),
             ranges: Vec::new(),
+            quantified: Vec::new(),
             strict: false,
         }
     }
@@ -135,6 +137,25 @@ impl SemanticContext for Evidence<'_> {
         }
         Ok(None)
     }
+
+    fn quantified_coercions(
+        &self,
+        occurrence: &Expr,
+    ) -> Result<Option<QuantifiedCoercions<'_>>, CanonicalizeError> {
+        if let Some((_, quantified)) = self
+            .quantified
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            return Ok(Some(*quantified));
+        }
+        if self.strict {
+            return Err(CanonicalizeError::Unsupported(
+                "foreign quantified occurrence".into(),
+            ));
+        }
+        Ok(None)
+    }
 }
 
 fn parse(sql: &str) -> Expr {
@@ -212,6 +233,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         memberships: Vec::new(),
         patterns: Vec::new(),
         ranges: Vec::new(),
+        quantified: Vec::new(),
         strict: true,
     };
     let catalog_context = Evidence {
@@ -227,6 +249,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         memberships: Vec::new(),
         patterns: Vec::new(),
         ranges: Vec::new(),
+        quantified: Vec::new(),
         strict: true,
     };
     let source = normalize(&source_context).unwrap();
@@ -992,6 +1015,256 @@ fn inconsistent_membership_proofs_are_refused() {
     }
 }
 
+/// Canonicalizes `declared` with `coercions` proved for its root quantified comparison and
+/// asserts that PostgreSQL's deparse of it, read without any proof, has the same canonical text.
+fn reconcile_quantified(
+    declared: &str,
+    coercions: QuantifiedCoercions<'_>,
+    deparsed: &str,
+) -> String {
+    let declared = parse(declared);
+    let context = Evidence {
+        quantified: vec![(&declared, coercions)],
+        ..Evidence::empty(&declared)
+    };
+    let canonical = normalize(&context).unwrap();
+    let deparsed = parse(deparsed);
+    assert_eq!(canonical, normalize(&Evidence::empty(&deparsed)).unwrap());
+    canonical
+}
+
+#[test]
+fn proved_quantified_comparisons_match_postgresql_deparse() {
+    // A proof may spell a target with any keyword PostgreSQL reads as the same type.
+    let (text, varchar, bpchar) = (data_type("TEXT"), data_type("VARCHAR"), data_type("bpchar"));
+    let (text_array, bpchar_array) = (data_type("TEXT[]"), data_type("bpchar[]"));
+    let to_text = Some(Conversion::Cast(&text));
+    let to_varchar = Some(Conversion::Cast(&varchar));
+    let to_bpchar = Some(Conversion::Cast(&bpchar));
+    let to_text_array = Some(Conversion::Cast(&text_array));
+    let to_bpchar_array = Some(Conversion::Cast(&bpchar_array));
+
+    assert_eq!(
+        reconcile_quantified(
+            "c = ANY (ARRAY['ab '::varchar, 'x'])",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Constructor(&[None, to_varchar]),
+                array: to_bpchar_array,
+            },
+            "(c = ANY ((ARRAY['ab '::character varying, 'x'::character varying])::bpchar[]))",
+        ),
+        "c = ANY(CAST(ARRAY[CAST('ab ' AS CHARACTER VARYING), CAST('x' AS CHARACTER VARYING)] AS bpchar[]))"
+    );
+    assert_eq!(
+        reconcile_quantified(
+            "c = ANY (ARRAY['x'::char(2), 'ab '::varchar])",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Constructor(&[None, to_bpchar]),
+                array: None,
+            },
+            "(c = ANY (ARRAY['x'::character(2), ('ab '::character varying)::bpchar]))",
+        ),
+        "c = ANY(ARRAY[CAST('x' AS CHARACTER(2)), CAST(CAST('ab ' AS CHARACTER VARYING) AS bpchar)])"
+    );
+    reconcile_quantified(
+        "c = ANY (ARRAY['ab '::text])",
+        QuantifiedCoercions {
+            left: to_text,
+            elements: QuantifiedElements::Constructor(&[None]),
+            array: None,
+        },
+        "((c)::text = ANY (ARRAY['ab '::text]))",
+    );
+    reconcile_quantified(
+        "s = ANY (ARRAY['ab ', 'x'])",
+        QuantifiedCoercions {
+            left: None,
+            elements: QuantifiedElements::Constructor(&[to_text, to_text]),
+            array: None,
+        },
+        "(s = ANY (ARRAY['ab '::text, 'x'::text]))",
+    );
+    assert_eq!(
+        reconcile_quantified(
+            "v = ANY (ARRAY['a', 'b'])",
+            QuantifiedCoercions {
+                left: to_text,
+                elements: QuantifiedElements::Constructor(&[to_text, to_text]),
+                array: None,
+            },
+            "((v)::text = ANY (ARRAY['a'::text, 'b'::text]))",
+        ),
+        "CAST(v AS TEXT) = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])"
+    );
+    assert_eq!(
+        reconcile_quantified(
+            "s <> ALL (ARRAY['a'::varchar, 'b'])",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Constructor(&[None, to_varchar]),
+                array: to_text_array,
+            },
+            "(s <> ALL ((ARRAY['a'::character varying, 'b'::character varying])::text[]))",
+        ),
+        "s != ALL(CAST(ARRAY[CAST('a' AS CHARACTER VARYING), CAST('b' AS CHARACTER VARYING)] AS TEXT[]))"
+    );
+    assert_eq!(
+        reconcile_quantified(
+            "s = ANY (ARRAY['a', 'b']::text[])",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::PushedCast(&[to_text, to_text]),
+                array: None,
+            },
+            "(s = ANY (ARRAY['a'::text, 'b'::text]))",
+        ),
+        "s = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])"
+    );
+    reconcile_quantified(
+        "c = ANY (CAST((ARRAY['a', 'b']) AS varchar[]))",
+        QuantifiedCoercions {
+            left: None,
+            elements: QuantifiedElements::PushedCast(&[to_varchar, to_varchar]),
+            array: to_bpchar_array,
+        },
+        "(c = ANY ((ARRAY['a'::character varying, 'b'::character varying])::bpchar[]))",
+    );
+    assert_eq!(
+        reconcile_quantified(
+            "s = ANY ('{a,b}')",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Whole,
+                array: to_text_array,
+            },
+            "(s = ANY ('{a,b}'::text[]))",
+        ),
+        "s = ANY(CAST('{a,b}' AS TEXT[]))"
+    );
+    reconcile_quantified(
+        "s = SOME (ARRAY['a'])",
+        QuantifiedCoercions {
+            left: None,
+            elements: QuantifiedElements::Constructor(&[to_text]),
+            array: None,
+        },
+        "(s = ANY (ARRAY['a'::text]))",
+    );
+}
+
+#[test]
+fn a_proved_quantified_comparison_nested_in_a_check_keeps_the_deparsed_grouping() {
+    let text = data_type("TEXT");
+    let elements = [Some(Conversion::Cast(&text))];
+    let coercions = QuantifiedCoercions {
+        left: None,
+        elements: QuantifiedElements::Constructor(&elements),
+        array: None,
+    };
+    for (declared, deparsed, canonical) in [
+        (
+            "i > 0 AND s = ANY (ARRAY['a'])",
+            "((i > 0) AND (s = ANY (ARRAY['a'::text])))",
+            "((i > 0) AND (s = ANY(ARRAY[CAST('a' AS TEXT)])))",
+        ),
+        (
+            "NOT (s = ANY (ARRAY['a']))",
+            "(NOT (s = ANY (ARRAY['a'::text])))",
+            "NOT (s = ANY(ARRAY[CAST('a' AS TEXT)]))",
+        ),
+    ] {
+        let declared = parse(declared);
+        let quantified = match &declared {
+            Expr::BinaryOp { right, .. } => right.as_ref(),
+            Expr::UnaryOp { expr, .. } => expr.as_ref(),
+            _ => panic!("expected a connective"),
+        };
+        let quantified = match quantified {
+            Expr::Nested(inner) => inner.as_ref(),
+            quantified => quantified,
+        };
+        let context = Evidence {
+            quantified: vec![(quantified, coercions)],
+            ..Evidence::empty(&declared)
+        };
+        let declared = normalize(&context).unwrap();
+        assert_eq!(declared, canonical);
+        let deparsed = parse(deparsed);
+        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    }
+}
+
+#[test]
+fn inconsistent_quantified_proofs_are_refused() {
+    let text = data_type("TEXT");
+    let text_array = data_type("TEXT[]");
+    let constant = parse("'{a}'");
+    let to_text = Some(Conversion::Cast(&text));
+    let to_text_array = Some(Conversion::Cast(&text_array));
+    for (sql, coercions) in [
+        (
+            "s = ANY ('{a,b}')",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Constructor(&[to_text, to_text]),
+                array: None,
+            },
+        ),
+        (
+            "s = ANY (ARRAY['a', 'b'])",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Constructor(&[to_text]),
+                array: None,
+            },
+        ),
+        (
+            "s = ANY (ARRAY['a'])",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::PushedCast(&[to_text]),
+                array: None,
+            },
+        ),
+        (
+            "s = ANY ('{a}'::text[])",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::PushedCast(&[to_text]),
+                array: None,
+            },
+        ),
+        (
+            "s = ANY (SELECT t FROM u)",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Whole,
+                array: to_text_array,
+            },
+        ),
+        (
+            "s = ANY (ARRAY['a'])",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Constructor(&[None]),
+                array: Some(Conversion::Constant(&constant)),
+            },
+        ),
+    ] {
+        let root = parse(sql);
+        let context = Evidence {
+            quantified: vec![(&root, coercions)],
+            ..Evidence::empty(&root)
+        };
+        assert!(
+            matches!(normalize(&context), Err(CanonicalizeError::Unsupported(_))),
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn folding_a_column_into_a_constant_is_refused() {
     let root = parse("i = j");
@@ -1157,6 +1430,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
         memberships: Vec::new(),
         patterns: Vec::new(),
         ranges: Vec::new(),
+        quantified: Vec::new(),
         strict: true,
     };
     let catalog_context = Evidence {
@@ -1178,6 +1452,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
         memberships: Vec::new(),
         patterns: Vec::new(),
         ranges: Vec::new(),
+        quantified: Vec::new(),
         strict: true,
     };
     let source = normalize(&source_context).unwrap();
@@ -1258,7 +1533,7 @@ fn materializing_a_coercion_keeps_an_existing_cast() {
     };
     assert_eq!(
         normalize(&context).unwrap(),
-        "(CAST(CAST(weight AS INT) AS NUMERIC) > 0)"
+        "(CAST(CAST(weight AS INTEGER) AS NUMERIC) > 0)"
     );
 }
 
@@ -1314,6 +1589,7 @@ fn provider_errors_are_not_silently_treated_as_missing_proofs() {
     for (sql, error) in [
         ("weight > 0", "foreign operator occurrence"),
         ("weight IN (1, 2)", "foreign membership occurrence"),
+        ("weight = ANY (ARRAY[1])", "foreign quantified occurrence"),
     ] {
         let root = parse(sql);
         let context = Evidence {
