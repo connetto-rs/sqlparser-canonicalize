@@ -6,13 +6,13 @@ use alloc::vec::Vec;
 use core::hash::{Hash, Hasher};
 
 use seahash::SeaHasher;
+use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{
-    AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CastKind, CeilFloorKind, CharacterLength,
-    DataType, DateTimeField, Distinct, ExactNumberInfo, Expr, ExtractSyntax, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgOperator, FunctionArguments, GroupByExpr, Ident, InTarget,
-    Interval, LimitClause, ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectModifiers,
-    SetExpr, Statement, Subscript, TableAlias, TableFactor, TableInheritance, TimezoneInfo,
-    UnaryOperator, Value,
+    AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CastKind, CeilFloorKind, DataType,
+    DateTimeField, Distinct, Expr, ExtractSyntax, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgOperator, FunctionArguments, GroupByExpr, Ident, InTarget, Interval, LimitClause,
+    ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectModifiers, SetExpr, Statement, Subscript,
+    TableAlias, TableFactor, TableInheritance, TimezoneInfo, UnaryOperator, Value,
 };
 use sqlparser::dialect::{AnsiDialect, Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::keywords::ALL_KEYWORDS;
@@ -1731,67 +1731,81 @@ fn type_text(data_type: &DataType, context: &RenderContext<'_>) -> String {
         element = inner;
         array = true;
     }
-    let mut text = postgres_keyword_type(element)
-        .map_or_else(|| element.to_string(), |keyword| keyword.to_string());
+    let mut text = postgres_keyword_type(element).unwrap_or_else(|| element.to_string());
     if array {
         text.push_str("[]");
     }
     text
 }
 
-/// Returns the type a PostgreSQL keyword type name reads as, in the spelling PostgreSQL deparses,
-/// or `None` for a name PostgreSQL reads one way only or does not read as a keyword type.
-fn postgres_keyword_type(data_type: &DataType) -> Option<DataType> {
-    Some(match *data_type {
-        DataType::Int(None) => DataType::Integer(None),
-        // A character type without a length holds one character, which `bpchar` does not.
-        DataType::Character(length)
-        | DataType::Char(length)
-        | DataType::Nchar(length)
-        | DataType::NationalCharacter(length)
-        | DataType::NationalChar(length) => DataType::Character(Some(
-            postgres_length(length)?.unwrap_or(CharacterLength::IntegerLength {
-                length: 1,
-                unit: None,
-            }),
-        )),
-        DataType::CharacterVarying(length)
-        | DataType::CharVarying(length)
-        | DataType::Varchar(length)
-        | DataType::NcharVarying(length)
-        | DataType::NationalCharacterVarying(length)
-        | DataType::NationalCharVarying(length) => {
-            DataType::CharacterVarying(postgres_length(length)?)
+/// Spells PostgreSQL keyword types through their built-in identity.
+fn postgres_keyword_type(data_type: &DataType) -> Option<String> {
+    match data_type {
+        DataType::Int(None)
+        | DataType::Character(_)
+        | DataType::Char(_)
+        | DataType::Nchar(_)
+        | DataType::NationalCharacter(_)
+        | DataType::NationalChar(_)
+        | DataType::CharacterVarying(_)
+        | DataType::CharVarying(_)
+        | DataType::Varchar(_)
+        | DataType::NcharVarying(_)
+        | DataType::NationalCharacterVarying(_)
+        | DataType::NationalCharVarying(_)
+        | DataType::Numeric(_)
+        | DataType::Decimal(_)
+        | DataType::Dec(_)
+        | DataType::Float(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Time(_, _)
+        | DataType::Bit(None) => {}
+        _ => return None,
+    }
+    Some(match sqlparser_expr_eval::builtin_type(data_type)? {
+        BuiltinType::Integer => "INTEGER".to_string(),
+        builtin @ (BuiltinType::Bpchar(length) | BuiltinType::Varchar(length)) => {
+            let name = if matches!(builtin, BuiltinType::Varchar(_)) {
+                "CHARACTER VARYING"
+            } else {
+                "CHARACTER"
+            };
+            match length {
+                Some(length) => format!("{name}({})", length.get()),
+                None => name.to_string(),
+            }
         }
-        DataType::Numeric(precision) | DataType::Decimal(precision) | DataType::Dec(precision) => {
-            DataType::Numeric(match precision {
-                ExactNumberInfo::Precision(digits) => ExactNumberInfo::PrecisionAndScale(digits, 0),
-                precision => precision,
-            })
+        BuiltinType::Numeric(modifier) => match modifier {
+            Some(modifier) => format!("NUMERIC({},{})", modifier.precision(), modifier.scale()),
+            None => "NUMERIC".to_string(),
+        },
+        BuiltinType::Real => "REAL".to_string(),
+        BuiltinType::DoublePrecision => "DOUBLE PRECISION".to_string(),
+        BuiltinType::Timestamp(precision)
+        | BuiltinType::TimestampTz(precision)
+        | BuiltinType::Time(precision)
+        | BuiltinType::TimeTz(precision) => {
+            let (DataType::Timestamp(_, timezone) | DataType::Time(_, timezone)) = data_type else {
+                return None;
+            };
+            let timezone = match timezone {
+                TimezoneInfo::None => TimezoneInfo::WithoutTimeZone,
+                timezone => *timezone,
+            };
+            let name = if matches!(data_type, DataType::Timestamp(_, _)) {
+                "TIMESTAMP"
+            } else {
+                "TIME"
+            };
+            match (precision, timezone) {
+                (Some(precision), TimezoneInfo::Tz) => format!("{name}TZ({precision})"),
+                (Some(precision), timezone) => format!("{name}({precision}){timezone}"),
+                (None, timezone) => format!("{name}{timezone}"),
+            }
         }
-        DataType::Float(ExactNumberInfo::Precision(1..=24)) => DataType::Real,
-        DataType::Float(ExactNumberInfo::None | ExactNumberInfo::Precision(25..=53)) => {
-            DataType::DoublePrecision
-        }
-        DataType::Timestamp(precision, TimezoneInfo::None) => {
-            DataType::Timestamp(precision, TimezoneInfo::WithoutTimeZone)
-        }
-        DataType::Time(precision, TimezoneInfo::None) => {
-            DataType::Time(precision, TimezoneInfo::WithoutTimeZone)
-        }
-        DataType::Bit(None) => DataType::Bit(Some(1)),
+        builtin @ BuiltinType::Bit(_) => format!("BIT({})", builtin.typmod()),
         _ => return None,
     })
-}
-
-/// Returns a character length PostgreSQL reads, as `Some(None)` when there is none, or `None`
-/// for a length PostgreSQL cannot read, such as `MAX` or one with a unit.
-const fn postgres_length(length: Option<CharacterLength>) -> Option<Option<CharacterLength>> {
-    match length {
-        None => Some(None),
-        Some(length @ CharacterLength::IntegerLength { unit: None, .. }) => Some(Some(length)),
-        Some(_) => None,
-    }
 }
 
 /// Refuses a call to a function named `ANY`, `SOME` or `ALL`.

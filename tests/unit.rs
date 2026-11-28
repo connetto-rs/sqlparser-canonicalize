@@ -1352,6 +1352,24 @@ fn postgresql_type_keywords_naming_one_type_share_its_deparsed_spelling() {
         ),
         (&["BIT", "BIT(1)"], "BIT(1)"),
         (
+            &["TIMESTAMP(7)", "TIMESTAMP(6) WITHOUT TIME ZONE"],
+            "TIMESTAMP(6) WITHOUT TIME ZONE",
+        ),
+        (
+            &["TIME(7)", "TIME(6) WITHOUT TIME ZONE"],
+            "TIME(6) WITHOUT TIME ZONE",
+        ),
+        (
+            &["TIMESTAMP(7) WITH TIME ZONE", "TIMESTAMP(6) WITH TIME ZONE"],
+            "TIMESTAMP(6) WITH TIME ZONE",
+        ),
+        (
+            &["TIME(7) WITH TIME ZONE", "TIME(6) WITH TIME ZONE"],
+            "TIME(6) WITH TIME ZONE",
+        ),
+        (&["TIMESTAMPTZ(7)", "TIMESTAMPTZ(6)"], "TIMESTAMPTZ(6)"),
+        (&["TIMETZ(7)", "TIMETZ(6)"], "TIMETZ(6)"),
+        (
             &[
                 "INT[]",
                 "INT[3]",
@@ -1381,6 +1399,11 @@ fn postgresql_type_keywords_naming_one_type_share_its_deparsed_spelling() {
         "TIMESTAMPTZ",
         "TIMESTAMP WITH TIME ZONE",
         "FLOAT(54)",
+        "CHAR(0)",
+        "VARCHAR(10485761)",
+        "NUMERIC(1001)",
+        "DECIMAL(0)",
+        "NUMERIC(3,1001)",
         "public.\"varchar\"",
     ] {
         assert_eq!(

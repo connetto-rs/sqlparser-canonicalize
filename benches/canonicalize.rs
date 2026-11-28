@@ -28,6 +28,18 @@ const CORPUS: &[(&str, &str)] = &[
         "group_by_having",
         "SELECT region, SUM(amount) FROM orders WHERE active = TRUE GROUP BY region HAVING COUNT(*) > 2",
     ),
+    (
+        "type_keywords",
+        "SELECT * FROM t WHERE a::INT = b::INTEGER AND c::CHAR = d::CHARACTER(1) AND e::DECIMAL(8,2) = f::NUMERIC(8,2) AND g::FLOAT(24) = h::REAL",
+    ),
+    (
+        "type_temporal",
+        "SELECT * FROM t WHERE a::TIMESTAMP(3) = b::TIMESTAMP(3) WITHOUT TIME ZONE AND c::TIME = d::TIME WITHOUT TIME ZONE AND e::TIMESTAMP(6) WITH TIME ZONE = f::TIMESTAMP(6) WITH TIME ZONE",
+    ),
+    (
+        "type_arrays",
+        "SELECT * FROM t WHERE a::INT[][] = b::INTEGER[] AND c::VARCHAR(8)[] = d::CHARACTER VARYING(8)[] AND e::BIT[] = f::BIT(1)[]",
+    ),
 ];
 
 /// Sorting operands is the only super-linear work in the crate, so it gets the widest inputs.
