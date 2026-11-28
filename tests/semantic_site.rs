@@ -137,8 +137,8 @@ impl SemanticContext for Scope {
             .map_err(|error| CanonicalizeError::Parse(error.to_string()))
     }
 
-    fn literal_cast(&self, _: &Expr) -> Result<Option<&Expr>, CanonicalizeError> {
-        Ok(None)
+    fn stores_constant(&self, _: &Expr) -> Result<bool, CanonicalizeError> {
+        Ok(false)
     }
 }
 

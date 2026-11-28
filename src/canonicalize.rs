@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -5,6 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{RefCell, RefMut};
 use core::hash::{Hash, Hasher};
+use sqlparser_expr_eval::CallResolution;
 use sqlparser_expr_eval::{
     CastDescription, CastFunctionArity, Coercion, CoercionStep, CommonTypeKind, Context,
     Evaluation, Guarantees, MembershipCoercions, MembershipElement, OperatorCoercions,
@@ -13,7 +15,7 @@ use sqlparser_expr_eval::{
 };
 
 use seahash::SeaHasher;
-use sql_values::postgres::BuiltinType;
+use sql_values::postgres::{BuiltinType, ConstExpr, PgValue, ShowType};
 use sqlparser::ast::{
     AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CastKind, CeilFloorKind, DataType,
     DateTimeField, Distinct, Expr, ExtractSyntax, Function, FunctionArg, FunctionArgExpr,
@@ -114,6 +116,7 @@ impl<'a> Canonicalizer<'a> {
     /// operations other than a proved `IN` list resolution.
     ///
     /// The expression must use this canonicalizer's dialect and execute in the provider's proved scope.
+    /// Constants use `DateStyle` `ISO`, `TimeZone` `UTC` and `IntervalStyle` `postgres`.
     ///
     /// # Errors
     /// Returns provider errors or refuses unsupported or non-round-trippable syntax.
@@ -483,10 +486,20 @@ fn normalize_expr_inner<C: SemanticContext>(
     }
 
     if is_literal_cast(expr, context)
-        && let Some(evidence) = context.evidence()
-        && let Some(constant) = evidence.literal_cast(expr)?
+        && let Some(mut evidence) = context.evidence()
+        && evidence.stores_constant(expr)?
     {
-        return constant_text(constant, depth, tight_parent, context);
+        let value = evaluate_operand(expr, &mut **evidence, context)?;
+        if value.ty().is_none() || (value.constant().is_none() && !value.is_always_null()) {
+            return Err(refused(
+                "a stored constant without a proved value and exact type",
+            ));
+        }
+        if let Some(text) =
+            evaluated_constant_text(&value, &**evidence, depth, ShowType::IfNeeded, context)?
+        {
+            return Ok(text);
+        }
     }
 
     let operands = RenderContext {
@@ -975,9 +988,16 @@ fn normalize_expr_inner<C: SemanticContext>(
                 ));
             }
             if matches!(kind, CastKind::Cast | CastKind::DoubleColon)
-                && is_identity_cast(expr, operand, context)?
+                && let Some(text) = resolved_written_cast_text(
+                    expr,
+                    operand,
+                    data_type,
+                    depth,
+                    tight_parent,
+                    context,
+                )?
             {
-                return normalize_expr_inner(operand, depth + 1, tight_parent, context);
+                return Ok(text);
             }
             let keyword = match kind {
                 CastKind::Cast | CastKind::DoubleColon => "CAST",
@@ -1196,7 +1216,15 @@ fn normalize_expr_inner<C: SemanticContext>(
                 ));
             }
             reject_lossy_quoting(&typed.value.value)?;
-            format!("{} {}", type_text(&typed.data_type, context), typed.value)
+            if context.is_semantic() {
+                format!(
+                    "CAST({} AS {})",
+                    typed.value,
+                    type_text(&typed.data_type, context)
+                )
+            } else {
+                format!("{} {}", type_text(&typed.data_type, context), typed.value)
+            }
         }
         Expr::Prefixed { prefix, value } => format!(
             "{prefix} {}",
@@ -1284,28 +1312,59 @@ fn coerced_operand_text<C: SemanticContext>(
             limit: MAX_EXPR_DEPTH,
         });
     }
-    if !explicit
-        && is_literal(operand, context)
-        && (conversion.steps.is_empty()
-            || matches!(
-                conversion.steps.as_slice(),
-                [CoercionStep::LiteralInput { .. }]
-            ))
+    let mut steps = conversion.steps.as_slice();
+    let constant = if let Some(mut evidence) = context.evidence()
+        && (is_literal(operand, context)
+            || (is_literal_cast(operand, context) && evidence.stores_constant(operand)?))
     {
-        match converted_literal_text(operand, conversion, depth, tight, context)? {
-            ConvertedLiteral::Text(text) => return Ok(Some(text)),
-            ConvertedLiteral::Refused => return Ok(None),
-            ConvertedLiteral::Unavailable => {}
+        let mut value = evaluate_operand(operand, &mut **evidence, context)?;
+        if let [
+            step @ CoercionStep::LiteralInput { type_name },
+            remaining @ ..,
+        ] = steps
+        {
+            value = if remaining.is_empty() && type_name == &conversion.target {
+                coerce(&mut **evidence, value, conversion)?
+            } else {
+                let input = Coercion {
+                    target: type_name.clone(),
+                    steps: vec![step.clone()],
+                };
+                coerce(&mut **evidence, value, &input)?
+            };
+            if value.always_raises() {
+                return Ok(None);
+            }
+            let text =
+                evaluated_constant_text(&value, &**evidence, depth, ShowType::IfNeeded, context)?;
+            if text.is_some() {
+                steps = remaining;
+            }
+            text
+        } else {
+            evaluated_constant_text(&value, &**evidence, depth, ShowType::IfNeeded, context)?
         }
-    }
-    if conversion.steps.is_empty() {
-        return normalize_expr_inner(expr, depth + 1, tight, context).map(Some);
-    }
-    let target = spelled!(conversion_type_text(conversion, explicit, context));
-    let mut text = format!(
-        "CAST({} AS {target})",
-        normalize_expr_inner(operand, depth + 1, false, context)?,
-    );
+    } else {
+        None
+    };
+    let mut text = if steps.is_empty() {
+        match constant {
+            Some(text) => text,
+            None => normalize_expr_inner(operand, depth + 1, tight, context)?,
+        }
+    } else {
+        let target = spelled!(conversion_steps_type_text(
+            &conversion.target,
+            steps,
+            explicit,
+            context
+        ));
+        let operand = match constant {
+            Some(text) => text,
+            None => normalize_expr_inner(operand, depth + 1, false, context)?,
+        };
+        format!("CAST({operand} AS {target})")
+    };
     if keep_collations {
         for (index, collation) in collations.iter().rev().enumerate() {
             text = if index + 1 == collations.len() && !tight {
@@ -1324,17 +1383,25 @@ fn conversion_type_text<C: SemanticContext>(
     explicit: bool,
     context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
+    conversion_steps_type_text(&conversion.target, &conversion.steps, explicit, context)
+}
+
+fn conversion_steps_type_text<C: SemanticContext>(
+    target: &Type<C::Type>,
+    mut steps: &[CoercionStep<C::Cast, C::Type>],
+    explicit: bool,
+    context: &RenderContext<'_, C>,
+) -> Result<Option<String>, CanonicalizeError> {
     let mut evidence = context
         .evidence()
         .ok_or_else(|| refused("a conversion without its context"))?;
-    let mut current_conversion = conversion;
     let supported = explicit
         || loop {
-            let steps = match current_conversion.steps.as_slice() {
+            let remaining = match steps {
                 [CoercionStep::DomainToBase { .. }, rest @ ..] => rest,
                 steps => steps,
             };
-            match steps {
+            match remaining {
                 [] => break true,
                 [step] => match step {
                     CoercionStep::LiteralInput { .. } | CoercionStep::Relabel(_) => break true,
@@ -1348,7 +1415,7 @@ fn conversion_type_text<C: SemanticContext>(
                                 })
                         );
                     }
-                    CoercionStep::Array { element } => current_conversion = element,
+                    CoercionStep::Array { element } => steps = &element.steps,
                     CoercionStep::DomainToBase { .. }
                     | CoercionStep::InOut(_)
                     | CoercionStep::AutomaticInOut { .. }
@@ -1365,14 +1432,8 @@ fn conversion_type_text<C: SemanticContext>(
         return Ok(None);
     }
     Ok(evidence
-        .type_spelling(&conversion.target)?
+        .type_spelling(target)?
         .map(|data_type| type_text(&data_type, context)))
-}
-
-enum ConvertedLiteral {
-    Text(String),
-    Refused,
-    Unavailable,
 }
 
 /// Reads an operand through the semantic context using the rendering dialect.
@@ -1394,104 +1455,83 @@ fn evaluate_operand<C: SemanticContext>(
     }
 }
 
-/// Recognizes a written cast for which PostgreSQL inserts no conversion node.
-fn is_identity_cast<C: SemanticContext>(
+/// Spells identity casts and constant inputs to same-type modifier functions.
+fn resolved_written_cast_text<C: SemanticContext>(
     expression: &Expr,
     operand: &Expr,
+    data_type: &DataType,
+    depth: usize,
+    tight: bool,
     context: &RenderContext<'_, C>,
-) -> Result<bool, CanonicalizeError> {
+) -> Result<Option<String>, CanonicalizeError> {
     let Some(mut evidence) = context.evidence() else {
-        return Ok(false);
+        return Ok(None);
     };
+    let operand = without_parentheses(operand);
     let value = evaluate_operand(operand, &mut **evidence, context)?;
     let Some(source) = value.ty() else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(evidence
-        .explicit_cast(expression, source)?
-        .is_some_and(|conversion| conversion.steps.is_empty() && &conversion.target == source))
+    let Some(conversion) = evidence.explicit_cast(expression, source)? else {
+        return Ok(None);
+    };
+    if conversion.steps.is_empty() && &conversion.target == source {
+        drop(evidence);
+        return normalize_expr_inner(operand, depth + 1, tight, context).map(Some);
+    }
+    if matches!(
+        conversion.steps.as_slice(),
+        [CoercionStep::LengthCoercion { .. }]
+    ) && let (Type::Builtin(source), Type::Builtin(target)) = (source, &conversion.target)
+        && source.pg_type() == target.pg_type()
+        && is_literal_cast(operand, context)
+        && evidence.stores_constant(operand)?
+        && let Some(text) =
+            evaluated_constant_text(&value, &**evidence, depth, ShowType::Never, context)?
+    {
+        return Ok(Some(format!(
+            "CAST({text} AS {})",
+            type_text(data_type, context)
+        )));
+    }
+    Ok(None)
 }
 
-fn converted_literal_text<C: SemanticContext>(
-    operand: &Expr,
-    conversion: &Coercion<C::Cast, C::Type>,
+fn evaluated_constant_text<C: SemanticContext>(
+    evaluation: &Evaluation<C::Type>,
+    evidence: &C,
     depth: usize,
-    tight: bool,
+    show_type: ShowType,
     context: &RenderContext<'_, C>,
-) -> Result<ConvertedLiteral, CanonicalizeError> {
-    use sql_values::postgres::{ConstExpr, ShowType};
-
-    if conversion.steps.is_empty() && !matches!(without_parentheses(operand), Expr::UnaryOp { .. })
-    {
-        return Ok(ConvertedLiteral::Unavailable);
-    }
-    let Some(mut evidence) = context.evidence() else {
-        return Ok(ConvertedLiteral::Unavailable);
+) -> Result<Option<String>, CanonicalizeError> {
+    let Some(Type::Builtin(target)) = evaluation.ty() else {
+        return Ok(None);
     };
-    let value = evaluate_operand(operand, &mut **evidence, context)?;
-    let value = coerce(&mut **evidence, value, conversion)?;
-    if value.always_raises() {
-        return Ok(ConvertedLiteral::Refused);
-    }
-    if !conversion.steps.is_empty()
-        && !matches!(
-            conversion.target,
-            Type::Builtin(
-                BuiltinType::Smallint
-                    | BuiltinType::Integer
-                    | BuiltinType::Bigint
-                    | BuiltinType::Uuid
-            )
-        )
-    {
-        return Ok(ConvertedLiteral::Unavailable);
-    }
-    let (Some(value), Type::Builtin(target)) = (value.constant(), &conversion.target) else {
-        return Ok(ConvertedLiteral::Unavailable);
+    let output = match evaluation.constant() {
+        Some(PgValue::Text(value)) => Some(Cow::Borrowed(value.as_str())),
+        Some(PgValue::Boolean(value)) => Some(Cow::Borrowed(if *value { "t" } else { "f" })),
+        Some(value) => Some(Cow::Owned(value.to_string())),
+        None if evaluation.is_always_null() => None,
+        None => return Ok(None),
     };
-    let Some(output) = value.output() else {
-        return Ok(ConvertedLiteral::Unavailable);
-    };
-    let output = output.to_string();
-    let spelling = ConstExpr::new(Some(&output), *target, ShowType::IfNeeded).to_string();
-    let mut constant = Parser::new(context.canonicalizer.dialect)
-        .try_with_sql(&spelling)
-        .and_then(|mut parser| parser.parse_expr())
-        .map_err(|error| CanonicalizeError::Parse(error.to_string()))?;
-    if let Expr::Cast { data_type, .. } = &mut constant {
-        let Some(spelling) = evidence.type_spelling(&conversion.target)? else {
-            return Ok(ConvertedLiteral::Unavailable);
+    let needs_label = ConstExpr::new(output.as_deref(), *target, show_type).needs_type_label();
+    if depth + 1 + usize::from(needs_label) > MAX_EXPR_DEPTH {
+        return Err(CanonicalizeError::TooDeep {
+            limit: MAX_EXPR_DEPTH,
+        });
+    }
+    let literal = ConstExpr::new(output.as_deref(), *target, ShowType::Never);
+    if needs_label {
+        let Some(spelling) = evidence.type_spelling(&Type::Builtin(*target))? else {
+            return Ok(None);
         };
-        *data_type = spelling.into_owned();
+        Ok(Some(format!(
+            "CAST({literal} AS {})",
+            type_text(&spelling, context)
+        )))
+    } else {
+        Ok(Some(literal.to_string()))
     }
-    constant_text(&constant, depth, tight, context).map(ConvertedLiteral::Text)
-}
-
-/// Spells a proved constant, which must be a literal or a cast of one, without consulting the
-/// semantic context, whose occurrences the constant's nodes are not.
-fn constant_text<C: SemanticContext>(
-    constant: &Expr,
-    depth: usize,
-    tight: bool,
-    context: &RenderContext<'_, C>,
-) -> Result<String, CanonicalizeError> {
-    let mut operand = constant;
-    // A loop, because a tree built in code can nest deeper than the stack allows.
-    while let Expr::Cast { expr, .. } = operand {
-        operand = without_parentheses(expr);
-    }
-    if !is_literal(operand, context) {
-        return Err(CanonicalizeError::Unsupported(
-            "A constant must be a literal or a chain of casts over one".to_string(),
-        ));
-    }
-    let unproved = RenderContext::<C> {
-        canonicalizer: context.canonicalizer,
-        rendering: Rendering::Semantic(None),
-        in_projection: false,
-        site: Site::Value,
-    };
-    normalize_expr_inner(constant, depth + 1, tight, &unproved)
 }
 
 /// Reports whether `expr` is a written cast of a literal, which a semantic context may spell as
@@ -2462,15 +2502,33 @@ fn function_text<C: SemanticContext>(
                 .transpose()?
                 .flatten()
             {
-                Some(sqlparser_expr_eval::CallResolution::Function(proof))
+                Some(CallResolution::Function(proof))
                     if proof.arguments.len() != list.args.len() =>
                 {
                     return Err(CanonicalizeError::Unsupported(
                         "A call proof must hold one conversion per written argument".to_string(),
                     ));
                 }
-                Some(sqlparser_expr_eval::CallResolution::Function(proof)) => Some(proof),
-                Some(sqlparser_expr_eval::CallResolution::Coercion(_)) | None => None,
+                Some(CallResolution::Function(proof)) => Some(proof),
+                Some(CallResolution::Coercion(conversion)) => {
+                    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] =
+                        list.args.as_slice()
+                    else {
+                        return Err(unsupported());
+                    };
+                    if let Some(text) = coerced_operand_text(
+                        argument,
+                        Some(&conversion),
+                        true,
+                        false,
+                        depth,
+                        context,
+                    )? {
+                        return Ok(text);
+                    }
+                    None
+                }
+                None => None,
             };
             let conversions = equality
                 .as_ref()

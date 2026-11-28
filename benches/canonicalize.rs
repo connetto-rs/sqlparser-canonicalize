@@ -12,9 +12,9 @@ use sqlparser_canonicalize::{
     CanonicalizeError, Canonicalizer, SemanticContext, Site, hash_canonical,
 };
 use sqlparser_expr_eval::{
-    ArrayCoercions, Builtin, CallCoercions, CallResolution, Callee, CalleeKind, Coercion,
-    CoercionStep, Context, Evaluation, MembershipCoercions, MembershipElement, NullInput,
-    NullResult, OperatorCoercions, OperatorDescription, Resolved, Type, Volatility,
+    ArrayCoercions, Builtin, CallCoercions, Callee, CalleeKind, Coercion, CoercionStep, Context,
+    Evaluation, MembershipCoercions, MembershipElement, NullInput, NullResult, OperatorCoercions,
+    OperatorDescription, Resolved, Type, Volatility,
 };
 
 /// One case per predicate shape, so a regression names the shape that caused it.
@@ -279,14 +279,14 @@ impl Context for SemanticFixture<'_> {
     fn call_resolution(
         &mut self,
         expression: &Expr,
-    ) -> Result<Option<CallResolution<(), (), ()>>, Self::Error> {
+    ) -> Result<Option<sqlparser_expr_eval::CallResolution<(), (), ()>>, Self::Error> {
         let Expr::BinaryOp { left, .. } = self.root else {
             return Ok(None);
         };
         Ok(
             (core::ptr::eq(left.as_ref(), expression) && matches!(expression, Expr::Function(_)))
                 .then(|| {
-                    CallResolution::Function(CallCoercions {
+                    sqlparser_expr_eval::CallResolution::Function(CallCoercions {
                         parameters: None,
                         function: (),
                         arguments: vec![Some(text_input())],
@@ -323,8 +323,8 @@ impl SemanticContext for SemanticFixture<'_> {
         })
     }
 
-    fn literal_cast(&self, _: &Expr) -> Result<Option<&Expr>, CanonicalizeError> {
-        Ok(None)
+    fn stores_constant(&self, _: &Expr) -> Result<bool, CanonicalizeError> {
+        Ok(false)
     }
 }
 

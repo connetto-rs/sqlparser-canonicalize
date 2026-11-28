@@ -76,9 +76,11 @@ struct Evidence<'a> {
     ranges: Vec<(&'a Expr, RangeCoercions<'a>)>,
     quantified: Vec<(&'a Expr, QuantifiedCoercions<'a>)>,
     calls: Vec<(&'a Expr, CallCoercions<'a>)>,
-    casts: Vec<(&'a Expr, Option<&'a Expr>)>,
+    call_casts: Vec<(&'a Expr, Coercion<'a>)>,
+    casts: Vec<(&'a Expr, bool)>,
     evaluations: Vec<(&'a Expr, evaluate::Evaluation<&'a DataType>)>,
     explicit_casts: Vec<(&'a Expr, Coercion<'a>)>,
+    hidden_type: Option<BuiltinType>,
     strict: bool,
 }
 
@@ -93,9 +95,11 @@ impl<'a> Evidence<'a> {
             ranges: Vec::new(),
             quantified: Vec::new(),
             calls: Vec::new(),
+            call_casts: Vec::new(),
             casts: Vec::new(),
             evaluations: Vec::new(),
             explicit_casts: Vec::new(),
+            hidden_type: None,
             strict: false,
         }
     }
@@ -106,6 +110,9 @@ impl SemanticContext for Evidence<'_> {
         &self,
         identity: &Type<Self::Type>,
     ) -> Result<Option<Cow<'_, DataType>>, CanonicalizeError> {
+        if matches!(identity, Type::Builtin(builtin) if Some(*builtin) == self.hidden_type) {
+            return Ok(None);
+        }
         Ok(Some(match identity {
             Type::Builtin(builtin) => Cow::Owned(data_type(&builtin.to_string())),
             Type::Catalog(handle) => Cow::Borrowed(*handle),
@@ -128,7 +135,7 @@ impl SemanticContext for Evidence<'_> {
         Ok(None)
     }
 
-    fn literal_cast(&self, occurrence: &Expr) -> Result<Option<&Expr>, CanonicalizeError> {
+    fn stores_constant(&self, occurrence: &Expr) -> Result<bool, CanonicalizeError> {
         if let Some((_, constant)) = self
             .casts
             .iter()
@@ -141,7 +148,7 @@ impl SemanticContext for Evidence<'_> {
                 "foreign cast occurrence".into(),
             ));
         }
-        Ok(None)
+        Ok(false)
     }
 }
 
@@ -153,6 +160,10 @@ impl<'a> Context for Evidence<'a> {
     type Cast = &'a DataType;
     type OperatorFamily = ();
     type Error = CanonicalizeError;
+
+    fn has_catalog(&self) -> bool {
+        !self.call_casts.is_empty()
+    }
 
     fn expression(
         &mut self,
@@ -404,6 +415,13 @@ impl<'a> Context for Evidence<'a> {
         {
             return Ok(Some(evaluate::CallResolution::Function(call.clone())));
         }
+        if let Some((_, conversion)) = self
+            .call_casts
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            return Ok(Some(evaluate::CallResolution::Coercion(conversion.clone())));
+        }
         if self.strict {
             return Err(CanonicalizeError::Unsupported(
                 "foreign call occurrence".into(),
@@ -497,9 +515,11 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
                 arguments: vec![None],
             },
         )],
+        call_casts: Vec::new(),
         casts: Vec::new(),
         evaluations: Vec::new(),
         explicit_casts: Vec::new(),
+        hidden_type: None,
         strict: true,
     };
     let mut catalog_context = Evidence {
@@ -518,9 +538,11 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
                 arguments: vec![None],
             },
         )],
-        casts: vec![(operands(&catalog).1, None)],
+        call_casts: Vec::new(),
+        casts: vec![(operands(&catalog).1, false)],
         evaluations: Vec::new(),
         explicit_casts: Vec::new(),
+        hidden_type: None,
         strict: true,
     };
     let source = normalize(&mut source_context).unwrap();
@@ -1143,6 +1165,29 @@ fn a_folded_literal_comparison_matches_its_deparse() {
         declared,
         normalize(&mut Evidence::empty(&deparsed)).unwrap()
     );
+}
+
+#[test]
+fn a_converted_folded_number_takes_the_cast_of_its_cast_postgresql_stores() {
+    let declared = parse("n = -1");
+    let mut context = Evidence {
+        operators: vec![(
+            &declared,
+            comparison(None, Some(literal(BuiltinType::Numeric(None)))),
+        )],
+        ..Evidence::empty(&declared)
+    };
+    let canonical = normalize(&mut context).unwrap();
+    assert_eq!(canonical, "(n = CAST('-1' AS NUMERIC))");
+    let deparsed = parse("(n = ('-1'::integer)::numeric)");
+    let Expr::Nested(stored_comparison) = &deparsed else {
+        panic!("expected parenthesized comparison");
+    };
+    let mut stored = Evidence {
+        casts: vec![(operands(stored_comparison).1, true)],
+        ..Evidence::empty(&deparsed)
+    };
+    assert_eq!(canonical, normalize(&mut stored).unwrap());
 }
 
 #[test]
@@ -1982,9 +2027,11 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
                 arguments: vec![None],
             },
         )],
+        call_casts: Vec::new(),
         casts: Vec::new(),
         evaluations: Vec::new(),
         explicit_casts: Vec::new(),
+        hidden_type: None,
         strict: true,
     };
     let mut catalog_context = Evidence {
@@ -2009,9 +2056,11 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
                 arguments: vec![None],
             },
         )],
+        call_casts: Vec::new(),
         casts: Vec::new(),
         evaluations: Vec::new(),
         explicit_casts: Vec::new(),
+        hidden_type: None,
         strict: true,
     };
     let source = normalize(&mut source_context).unwrap();
@@ -2374,35 +2423,109 @@ fn unquotable_column_and_field_roots_are_refused() {
 }
 
 #[test]
+fn signed_constants_keep_their_source_type_under_conversion() {
+    let declared = parse("n = -1");
+    let numeric = data_type("numeric");
+    let mut context = Evidence {
+        operators: vec![(&declared, comparison(None, Some(cast(&numeric))))],
+        ..Evidence::empty(&declared)
+    };
+    let deparsed = parse("n = ('-1'::integer)::numeric");
+    assert_eq!(
+        normalize(&mut context).unwrap(),
+        normalize(&mut Evidence::empty(&deparsed)).unwrap()
+    );
+}
+
+#[test]
+fn input_constants_keep_their_type_before_a_remaining_conversion() {
+    let declared = parse("n = '007'");
+    let numeric = data_type("numeric");
+    let mut context = Evidence {
+        operators: vec![(
+            &declared,
+            comparison(
+                None,
+                Some(Coercion {
+                    target: Type::Builtin(BuiltinType::Numeric(None)),
+                    steps: vec![
+                        CoercionStep::LiteralInput {
+                            type_name: Type::Builtin(BuiltinType::Integer),
+                        },
+                        CoercionStep::Function(&numeric),
+                    ],
+                }),
+            ),
+        )],
+        ..Evidence::empty(&declared)
+    };
+    let deparsed = parse("n = (7)::numeric");
+    assert_eq!(
+        normalize(&mut context).unwrap(),
+        normalize(&mut Evidence::empty(&deparsed)).unwrap()
+    );
+}
+
+#[test]
+fn written_literal_casts_preserve_the_exact_stored_type() {
+    let declared = parse("n = '0007'::bigint");
+    let mut context = Evidence {
+        casts: vec![(operands(&declared).1, true)],
+        ..Evidence::empty(&declared)
+    };
+    assert_eq!(
+        normalize(&mut context).unwrap(),
+        "(n = CAST('7' AS BIGINT))"
+    );
+}
+
+#[test]
+fn resolved_type_name_calls_spell_their_conversion() {
+    let integer = data_type("integer");
+    for (source, conversion, expected) in [
+        ("int4('007')", literal(BuiltinType::Integer), "7"),
+        ("int4(n)", cast(&integer), "CAST(n AS INTEGER)"),
+    ] {
+        let expression = parse(source);
+        let mut context = Evidence {
+            call_casts: vec![(&expression, conversion)],
+            ..Evidence::empty(&expression)
+        };
+        assert_eq!(normalize(&mut context).unwrap(), expected);
+    }
+}
+
+#[test]
 fn written_casts_of_literals_take_the_constants_postgresql_stores() {
-    let uuid = "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid";
     let uuid_text = "(id = CAST(CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) AS TEXT))";
-    for (declared, constant, deparsed, canonical) in [
+    for (declared, deparsed, canonical) in [
         (
             "id = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid::text",
-            uuid,
             "(id = ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid)::text)",
             uuid_text,
         ),
         (
             "id = uuid 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text",
-            uuid,
             "(id = ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid)::text)",
             uuid_text,
         ),
         (
             "id = int4('7')::text",
-            "7",
             "(id = (7)::text)",
             "(id = CAST(7 AS TEXT))",
         ),
     ] {
         let declared = parse(declared);
-        let constant = parse(constant);
         let mut context = Evidence {
-            casts: vec![(cast_operand(operands(&declared).1), Some(&constant))],
+            casts: vec![(cast_operand(operands(&declared).1), true)],
             ..Evidence::empty(&declared)
         };
+        let cast = cast_operand(operands(&declared).1);
+        if matches!(cast, Expr::Function(_)) {
+            context
+                .call_casts
+                .push((cast, literal(BuiltinType::Integer)));
+        }
         let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
@@ -2411,14 +2534,13 @@ fn written_casts_of_literals_take_the_constants_postgresql_stores() {
             normalize(&mut Evidence::empty(&deparsed)).unwrap()
         );
     }
-    for (declared, constant, canonical) in [
-        ("n = '007'::integer", "7", "(n = 7)"),
-        ("n = (-5)::integer", "-5", "(n = - 5)"),
+    for (declared, canonical) in [
+        ("n = '007'::integer", "(n = 7)"),
+        ("n = (-5)::integer", "(n = CAST('-5' AS INTEGER))"),
     ] {
         let declared = parse(declared);
-        let constant = parse(constant);
         let mut context = Evidence {
-            casts: vec![(operands(&declared).1, Some(&constant))],
+            casts: vec![(operands(&declared).1, true)],
             ..Evidence::empty(&declared)
         };
         assert_eq!(normalize(&mut context).unwrap(), canonical);
@@ -2427,11 +2549,10 @@ fn written_casts_of_literals_take_the_constants_postgresql_stores() {
 
 #[test]
 fn proved_constants_are_spelled_without_consulting_the_context() {
-    let constant = parse("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
     let canonical = "CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)";
     let written = parse("'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid");
     let mut context = Evidence {
-        casts: vec![(&written, Some(&constant))],
+        casts: vec![(&written, true)],
         strict: true,
         ..Evidence::empty(&written)
     };
@@ -2453,19 +2574,16 @@ fn proved_constants_are_spelled_without_consulting_the_context() {
 }
 
 #[test]
-fn a_written_cast_folds_only_into_a_literal_or_a_chain_of_casts_over_one() {
+fn a_stored_constant_requires_a_proved_value_and_type() {
     let written = parse("'7'::integer");
-    for constant in [
-        "j",
-        "int4(7)",
-        "CAST(j AS INTEGER)",
-        "CAST(CAST(j AS INTEGER) AS NUMERIC)",
-        "CAST(int4(7) AS NUMERIC)",
-        "CAST(-(7::integer) AS NUMERIC)",
+    for evaluation in [
+        evaluate::Evaluation::unknown(None),
+        evaluate::Evaluation::unknown(Type::Builtin(BuiltinType::Integer)),
+        evaluate::Evaluation::raising(Type::Builtin(BuiltinType::Integer)),
     ] {
-        let constant = parse(constant);
         let mut context = Evidence {
-            casts: vec![(&written, Some(&constant))],
+            casts: vec![(&written, true)],
+            evaluations: vec![(&written, evaluation)],
             ..Evidence::empty(&written)
         };
         assert!(matches!(
@@ -2492,9 +2610,8 @@ fn only_written_casts_of_literals_are_asked_for_a_constant() {
 fn a_cast_over_a_folded_constant_is_asked_as_a_whole_then_by_its_operand() {
     let declared = parse("n = '7'::integer::bigint");
     let outer = operands(&declared).1;
-    let seven = parse("7");
     let mut context = Evidence {
-        casts: vec![(outer, None), (cast_operand(outer), Some(&seven))],
+        casts: vec![(outer, false), (cast_operand(outer), true)],
         strict: true,
         columns: vec![(operands(&declared).0, reference(&["n"]))],
         operators: vec![(&declared, comparison(None, None))],
@@ -2511,26 +2628,37 @@ fn a_cast_over_a_folded_constant_is_asked_as_a_whole_then_by_its_operand() {
 
 #[test]
 fn written_intervals_take_the_constants_postgresql_stores() {
-    for (declared, constant, deparsed, canonical) in [
+    for (declared, deparsed, canonical) in [
         (
             "d < (interval '90 minutes')::interval hour",
-            "'01:30:00'::interval hour",
             "(d < '01:30:00'::interval hour)",
             "(d < CAST('01:30:00' AS INTERVAL HOUR))",
         ),
         (
             "d < interval '90 minutes' hour",
-            "'01:00:00'::interval hour",
             "(d < '01:00:00'::interval hour)",
             "(d < CAST('01:00:00' AS INTERVAL HOUR))",
         ),
     ] {
         let declared = parse(declared);
-        let constant = parse(constant);
-        let mut context = Evidence {
-            casts: vec![(operands(&declared).1, Some(&constant))],
-            ..Evidence::empty(&declared)
-        };
+        let occurrence = operands(&declared).1;
+        let mut context = Evidence::empty(&declared);
+        if let Expr::Cast { data_type, .. } = occurrence {
+            let target = evaluate::builtin_type(data_type).unwrap();
+            context.casts = vec![(occurrence, false), (cast_operand(occurrence), true)];
+            context.explicit_casts.push((
+                occurrence,
+                Coercion {
+                    target: Type::Builtin(target),
+                    steps: vec![CoercionStep::LengthCoercion {
+                        cast: data_type,
+                        typmod: target.typmod(),
+                    }],
+                },
+            ));
+        } else {
+            context.casts.push((occurrence, true));
+        }
         let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
@@ -2868,12 +2996,12 @@ fn coerced_noncollatable_literals_drop_collation() {
         (
             "flag = 'true' COLLATE \"C\"",
             BuiltinType::Boolean,
-            "(flag = CAST('true' AS BOOLEAN))",
+            "(flag = true)",
         ),
         (
             "amount = '1.5' COLLATE \"C\"",
             BuiltinType::Numeric(None),
-            "(amount = CAST('1.5' AS NUMERIC))",
+            "(amount = 1.5)",
         ),
         (
             "label = 'abc' COLLATE \"C\"",
@@ -2926,4 +3054,56 @@ fn pushed_cast_elements_use_explicit_conversion_plans() {
         canonical,
         "s = ANY(ARRAY[CAST('a' AS TEXT), CAST(1 AS TEXT)])"
     );
+}
+
+#[test]
+fn stored_constants_keep_written_types_when_respelling_is_forbidden() {
+    let expression = parse("'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid");
+    let mut context = Evidence {
+        casts: vec![(&expression, true)],
+        hidden_type: Some(BuiltinType::Uuid),
+        ..Evidence::empty(&expression)
+    };
+    assert_eq!(
+        normalize(&mut context).unwrap(),
+        "CAST('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' AS UUID)"
+    );
+}
+
+#[test]
+fn catalog_typed_strings_use_cast_syntax_without_a_value_proof() {
+    let expression = parse("m = mood 'happy'");
+    assert_eq!(
+        normalize(&mut Evidence::empty(&expression)).unwrap(),
+        "(m = CAST('happy' AS mood))"
+    );
+}
+
+#[test]
+fn empty_conversion_plans_keep_runtime_casts() {
+    for (source, target, expected) in [
+        ("n = (2)::numeric", "numeric", "(n = CAST(2 AS NUMERIC))"),
+        (
+            "c = ('x'::text)::bpchar",
+            "bpchar",
+            "(c = CAST(CAST('x' AS TEXT) AS bpchar))",
+        ),
+    ] {
+        let expression = parse(source);
+        let target = data_type(target);
+        let mut context = Evidence {
+            operators: vec![(
+                &expression,
+                comparison(
+                    None,
+                    Some(Coercion {
+                        target: Type::Builtin(evaluate::builtin_type(&target).unwrap()),
+                        steps: Vec::new(),
+                    }),
+                ),
+            )],
+            ..Evidence::empty(&expression)
+        };
+        assert_eq!(normalize(&mut context).unwrap(), expected);
+    }
 }

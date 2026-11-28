@@ -93,11 +93,11 @@ pub trait SemanticContext: Context<Error = CanonicalizeError> {
         identity: &sqlparser_expr_eval::Type<Self::Type>,
     ) -> Result<Option<Cow<'_, DataType>>, CanonicalizeError>;
 
-    /// Returns the constant PostgreSQL stores for a written literal cast occurrence.
+    /// Proves PostgreSQL stores a constant for this written literal-cast occurrence.
     ///
     /// # Errors
     /// Returns an error for a foreign occurrence or unavailable required proof.
-    fn literal_cast(&self, occurrence: &Expr) -> Result<Option<&Expr>, CanonicalizeError>;
+    fn stores_constant(&self, occurrence: &Expr) -> Result<bool, CanonicalizeError>;
 }
 
 pub(crate) struct SchemaFree;
@@ -139,7 +139,7 @@ impl SemanticContext for SchemaFree {
         Ok(None)
     }
 
-    fn literal_cast(&self, _: &Expr) -> Result<Option<&Expr>, CanonicalizeError> {
-        Ok(None)
+    fn stores_constant(&self, _: &Expr) -> Result<bool, CanonicalizeError> {
+        Ok(false)
     }
 }
