@@ -1146,30 +1146,42 @@ fn constant_text(
 }
 
 /// Reports whether `expr` is a written cast of a literal, which a semantic context may spell as
-/// the constant the server stores. That is a `CAST` or `::` without `FORMAT` over a literal, a
-/// typed string, or a plain call with one unnamed literal argument.
-fn is_literal_cast(expr: &Expr, context: &RenderContext<'_>) -> bool {
-    match expr {
-        Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
-            expr,
-            data_type: _,
-            format: None,
-        } => is_literal(expr, context),
-        Expr::TypedString(typed) => !typed.uses_odbc_syntax,
-        Expr::Function(function) if is_plain_call(function) => match &function.args {
-            FunctionArguments::List(list)
-                if list.duplicate_treatment.is_none() && list.clauses.is_empty() =>
-            {
-                matches!(
-                    list.args.as_slice(),
-                    [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))]
-                        if is_literal(argument, context)
-                )
+/// the constant the server stores. That is a typed string, an interval or a plain call with one
+/// unnamed argument over a literal, or a `CAST` or `::` without `FORMAT` over a literal or over
+/// another such cast, under any parentheses.
+fn is_literal_cast(mut expr: &Expr, context: &RenderContext<'_>) -> bool {
+    // A loop, because a tree built in code can nest deeper than the stack allows.
+    loop {
+        match expr {
+            Expr::Cast {
+                kind: CastKind::Cast | CastKind::DoubleColon,
+                expr: operand,
+                data_type: _,
+                format: None,
+            } => {
+                if is_literal(operand, context) {
+                    return true;
+                }
+                expr = without_parentheses(operand);
             }
-            _ => false,
-        },
-        _ => false,
+            Expr::TypedString(typed) => return !typed.uses_odbc_syntax,
+            Expr::Interval(interval) => return is_literal(&interval.value, context),
+            Expr::Function(function) if is_plain_call(function) => {
+                return match &function.args {
+                    FunctionArguments::List(list)
+                        if list.duplicate_treatment.is_none() && list.clauses.is_empty() =>
+                    {
+                        matches!(
+                            list.args.as_slice(),
+                            [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))]
+                                if is_literal(argument, context)
+                        )
+                    }
+                    _ => false,
+                };
+            }
+            _ => return false,
+        }
     }
 }
 

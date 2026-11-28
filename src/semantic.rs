@@ -238,14 +238,16 @@ pub trait SemanticContext {
     ) -> Result<Option<CallCoercions<'_>>, CanonicalizeError>;
 
     /// Returns the constant the server stores for a written cast of a literal, asked for every
-    /// `CAST` or `::` without `FORMAT` whose operand is a literal, signed or not, under any
-    /// parentheses, every typed string such as `UUID '...'`, and every plain call with one
-    /// unnamed literal argument, such as `int4('7')`.
+    /// typed string such as `UUID '...'`, every interval and every plain call with one unnamed
+    /// argument, such as `int4('7')`, over a literal, signed or not, under any parentheses, and
+    /// for every `CAST` or `::` without `FORMAT` over such a literal or such an occurrence.
     ///
     /// The constant must be a literal or a cast of one, proved to be the value and type the
     /// server makes of the occurrence when it reads the expression. It replaces the occurrence
-    /// alone, so an enclosing cast stays as written, and it is spelled without consulting this
-    /// context. `None` keeps the cast as written, and for a call leaves its arguments to
+    /// alone and is spelled without consulting this context. A cast over another asked
+    /// occurrence is asked as a whole first, and on `None` stays as written while its operand is
+    /// asked in turn, so `'7'::integer::bigint` can be spelled `CAST(7 AS BIGINT)` as PostgreSQL
+    /// stores it. `None` keeps the cast as written, and for a call leaves its arguments to
     /// [`call_coercions`](Self::call_coercions).
     ///
     /// # Errors

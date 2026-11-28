@@ -1860,24 +1860,70 @@ fn a_written_cast_folds_only_into_a_literal_or_a_cast_of_one() {
     }
 }
 
-/// A strict context fails every occurrence it is asked about and lists no answer for, so these
-/// render only when the renderer leaves `TRY_CAST` and a cast over a cast unasked.
+/// A strict context fails every occurrence it is asked about and lists no answer for, so this
+/// renders only when the renderer leaves `TRY_CAST` and a cast over it unasked.
 #[test]
 fn only_written_casts_of_literals_are_asked_for_a_constant() {
-    let try_cast = parse("TRY_CAST('7' AS INTEGER)");
+    let try_cast = parse("TRY_CAST('7' AS INTEGER)::text");
     let context = Evidence {
         strict: true,
         ..Evidence::empty(&try_cast)
     };
-    assert_eq!(normalize(&context).unwrap(), "TRY_CAST('7' AS INTEGER)");
-    let chain = parse("'7'::integer::text");
-    let context = Evidence {
-        casts: vec![(cast_operand(&chain), None)],
-        strict: true,
-        ..Evidence::empty(&chain)
-    };
     assert_eq!(
         normalize(&context).unwrap(),
-        "CAST(CAST('7' AS INTEGER) AS TEXT)"
+        "CAST(TRY_CAST('7' AS INTEGER) AS TEXT)"
     );
+}
+
+#[test]
+fn a_cast_over_a_folded_constant_is_asked_as_a_whole_then_by_its_operand() {
+    let declared = parse("n = '7'::integer::bigint");
+    let outer = operands(&declared).1;
+    let seven = parse("7");
+    let context = Evidence {
+        casts: vec![(outer, None), (cast_operand(outer), Some(&seven))],
+        strict: true,
+        columns: vec![(operands(&declared).0, reference(&["n"]))],
+        operators: vec![(
+            &declared,
+            OperatorCoercions {
+                left: None,
+                right: None,
+            },
+        )],
+        ..Evidence::empty(&declared)
+    };
+    let declared = normalize(&context).unwrap();
+    assert_eq!(declared, "(n = CAST(7 AS BIGINT))");
+    let deparsed = parse("(n = (7)::bigint)");
+    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+}
+
+#[test]
+fn written_intervals_take_the_constants_postgresql_stores() {
+    for (declared, constant, deparsed, canonical) in [
+        (
+            "d < (interval '90 minutes')::interval hour",
+            "'01:30:00'::interval hour",
+            "(d < '01:30:00'::interval hour)",
+            "(d < CAST('01:30:00' AS INTERVAL HOUR))",
+        ),
+        (
+            "d < interval '90 minutes' hour",
+            "'01:00:00'::interval hour",
+            "(d < '01:00:00'::interval hour)",
+            "(d < CAST('01:00:00' AS INTERVAL HOUR))",
+        ),
+    ] {
+        let declared = parse(declared);
+        let constant = parse(constant);
+        let context = Evidence {
+            casts: vec![(operands(&declared).1, Some(&constant))],
+            ..Evidence::empty(&declared)
+        };
+        let declared = normalize(&context).unwrap();
+        assert_eq!(declared, canonical);
+        let deparsed = parse(deparsed);
+        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    }
 }
