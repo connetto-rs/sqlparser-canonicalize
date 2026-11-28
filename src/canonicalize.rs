@@ -445,6 +445,13 @@ fn normalize_expr_inner(
         return qualified_name_text(parts.iter(), NamePlace::Operand, context);
     }
 
+    if is_literal_cast(expr, context)
+        && let Some(evidence) = context.evidence()
+        && let Some(constant) = evidence.literal_cast(expr)?
+    {
+        return constant_text(constant, depth, tight_parent, context);
+    }
+
     if let Expr::In {
         expr: subject,
         target: InTarget::List(list),
@@ -1104,17 +1111,76 @@ fn coerced_operand_text(
             Ok(text)
         }
         Conversion::Constant(constant) => {
-            let is_constant = match constant {
-                Expr::Cast { expr, .. } => is_literal(expr, context),
-                constant => is_literal(constant, context),
-            };
-            if !is_literal(operand, context) || !is_constant {
+            if !is_literal(operand, context) {
                 return Err(CanonicalizeError::Unsupported(
-                    "Only a literal converts to a constant, which must be a literal or a cast of one"
-                        .to_string(),
+                    "Only a literal converts to a constant".to_string(),
                 ));
             }
-            normalize_expr_inner(constant, depth + 1, tight, context)
+            constant_text(constant, depth, tight, context)
+        }
+    }
+}
+
+/// Spells a proved constant, which must be a literal or a cast of one, without consulting the
+/// semantic context, whose occurrences the constant's nodes are not.
+fn constant_text(
+    constant: &Expr,
+    depth: usize,
+    tight: bool,
+    context: &RenderContext<'_>,
+) -> Result<String, CanonicalizeError> {
+    let is_constant = match constant {
+        Expr::Cast { expr, .. } => is_literal(expr, context),
+        constant => is_literal(constant, context),
+    };
+    if !is_constant {
+        return Err(CanonicalizeError::Unsupported(
+            "A constant must be a literal or a cast of one".to_string(),
+        ));
+    }
+    let unproved = RenderContext {
+        canonicalizer: context.canonicalizer,
+        rendering: Rendering::Semantic(None),
+    };
+    normalize_expr_inner(constant, depth + 1, tight, &unproved)
+}
+
+/// Reports whether `expr` is a written cast of a literal, which a semantic context may spell as
+/// the constant the server stores. That is a typed string, an interval or a plain call with one
+/// unnamed argument over a literal, or a `CAST` or `::` without `FORMAT` over a literal or over
+/// another such cast, under any parentheses.
+fn is_literal_cast(mut expr: &Expr, context: &RenderContext<'_>) -> bool {
+    // A loop, because a tree built in code can nest deeper than the stack allows.
+    loop {
+        match expr {
+            Expr::Cast {
+                kind: CastKind::Cast | CastKind::DoubleColon,
+                expr: operand,
+                data_type: _,
+                format: None,
+            } => {
+                if is_literal(operand, context) {
+                    return true;
+                }
+                expr = without_parentheses(operand);
+            }
+            Expr::TypedString(typed) => return !typed.uses_odbc_syntax,
+            Expr::Interval(interval) => return is_literal(&interval.value, context),
+            Expr::Function(function) if is_plain_call(function) => {
+                return match &function.args {
+                    FunctionArguments::List(list)
+                        if list.duplicate_treatment.is_none() && list.clauses.is_empty() =>
+                    {
+                        matches!(
+                            list.args.as_slice(),
+                            [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))]
+                                if is_literal(argument, context)
+                        )
+                    }
+                    _ => false,
+                };
+            }
+            _ => return false,
         }
     }
 }
@@ -1806,26 +1872,11 @@ fn function_text(
     depth: usize,
     context: &RenderContext<'_>,
 ) -> Result<String, CanonicalizeError> {
-    let Function {
-        name,
-        uses_odbc_syntax,
-        parameters,
-        args,
-        filter,
-        null_treatment,
-        over,
-        within_group,
-    } = function;
+    let Function { name, args, .. } = function;
     reject_quantifier_name(name)?;
-    let plain = !*uses_odbc_syntax
-        && matches!(parameters, FunctionArguments::None)
-        && filter.is_none()
-        && null_treatment.is_none()
-        && over.is_none()
-        && within_group.is_empty();
     let unsupported =
         || CanonicalizeError::Unsupported(format!("Call to {name} is not a plain function call"));
-    if !plain {
+    if !is_plain_call(function) {
         return Err(unsupported());
     }
     let name = object_name_text(name, NamePlace::Function, context)?;
@@ -1856,6 +1907,27 @@ fn function_text(
             Ok(text)
         }
     }
+}
+
+/// Reports whether `function` is a plain call, with no parameters, filter, null treatment,
+/// window or ordered set.
+fn is_plain_call(function: &Function) -> bool {
+    let Function {
+        name: _,
+        uses_odbc_syntax,
+        parameters,
+        args: _,
+        filter,
+        null_treatment,
+        over,
+        within_group,
+    } = function;
+    !*uses_odbc_syntax
+        && matches!(parameters, FunctionArguments::None)
+        && filter.is_none()
+        && null_treatment.is_none()
+        && over.is_none()
+        && within_group.is_empty()
 }
 
 /// Spells call arguments in written order, each under its proved conversion when `conversions`
