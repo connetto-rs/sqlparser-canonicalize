@@ -1,17 +1,71 @@
+extern crate alloc;
+
+use alloc::borrow::Cow;
 use core::ptr;
 
+use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-    InTarget, Query, SelectItem, SetExpr,
+    BinaryOperator, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    Ident, InTarget, Query, SelectItem, SetExpr,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser_canonicalize::{
-    ArrayCoercions, CallCoercions, CanonicalizeError, Canonicalizer, Conversion,
-    MembershipCoercions, MembershipElement, OperatorCoercions, PatternCoercions,
-    QuantifiedCoercions, QuantifiedElements, QuantifiedOperand, RangeCoercions, SemanticContext,
-    hash_canonical,
+    CanonicalizeError, Canonicalizer, SemanticContext, Site, hash_canonical,
 };
+use sqlparser_expr_eval::{
+    self as evaluate, Callee, CoercionStep, Context, OperatorDescription, Resolved, Type,
+};
+
+type Coercion<'a> = evaluate::Coercion<&'a DataType, &'a DataType>;
+type OperatorCoercions<'a> =
+    evaluate::OperatorCoercions<BinaryOperator, &'a DataType, &'a DataType>;
+type ArrayCoercions<'a> = evaluate::ArrayCoercions<BinaryOperator, &'a DataType, &'a DataType>;
+type MembershipCoercions<'a> =
+    evaluate::MembershipCoercions<BinaryOperator, &'a DataType, &'a DataType>;
+type MembershipElement<'a> =
+    evaluate::MembershipElement<BinaryOperator, &'a DataType, &'a DataType>;
+type PatternCoercions<'a> =
+    evaluate::PatternCoercions<BinaryOperator, &'a DataType, &'a DataType, &'a DataType>;
+type RangeCoercions<'a> = evaluate::RangeCoercions<BinaryOperator, &'a DataType, &'a DataType>;
+type QuantifiedCoercions<'a> =
+    evaluate::QuantifiedCoercions<BinaryOperator, &'a DataType, &'a DataType>;
+type CallCoercions<'a> = evaluate::CallCoercions<&'a DataType, &'a DataType, &'a DataType>;
+use evaluate::QuantifiedElements;
+
+fn cast(target: &DataType) -> Coercion<'_> {
+    Coercion {
+        target: evaluate::builtin_type(target).map_or(Type::Catalog(target), Type::Builtin),
+        steps: vec![CoercionStep::Relabel(target)],
+    }
+}
+
+fn literal(target: BuiltinType) -> Coercion<'static> {
+    Coercion {
+        target: Type::Builtin(target),
+        steps: vec![CoercionStep::LiteralInput {
+            type_name: Type::Builtin(target),
+        }],
+    }
+}
+
+fn integer_constant() -> Coercion<'static> {
+    Coercion {
+        target: Type::Builtin(BuiltinType::Integer),
+        steps: Vec::new(),
+    }
+}
+
+fn comparison<'a>(
+    left: Option<Coercion<'a>>,
+    right: Option<Coercion<'a>>,
+) -> OperatorCoercions<'a> {
+    OperatorCoercions {
+        operator: BinaryOperator::Eq,
+        left,
+        right,
+    }
+}
 
 struct Evidence<'a> {
     root: &'a Expr,
@@ -23,8 +77,8 @@ struct Evidence<'a> {
     quantified: Vec<(&'a Expr, QuantifiedCoercions<'a>)>,
     calls: Vec<(&'a Expr, CallCoercions<'a>)>,
     casts: Vec<(&'a Expr, Option<&'a Expr>)>,
-    constructors: Vec<(&'a Expr, Option<&'a [Option<Conversion<'a>>]>)>,
-    identities: Vec<(&'a Expr, bool)>,
+    evaluations: Vec<(&'a Expr, evaluate::Evaluation<&'a DataType>)>,
+    explicit_casts: Vec<(&'a Expr, Coercion<'a>)>,
     strict: bool,
 }
 
@@ -40,16 +94,22 @@ impl<'a> Evidence<'a> {
             quantified: Vec::new(),
             calls: Vec::new(),
             casts: Vec::new(),
-            constructors: Vec::new(),
-            identities: Vec::new(),
+            evaluations: Vec::new(),
+            explicit_casts: Vec::new(),
             strict: false,
         }
     }
 }
 
 impl SemanticContext for Evidence<'_> {
-    fn expression(&self) -> &Expr {
-        self.root
+    fn type_spelling(
+        &self,
+        identity: &Type<Self::Type>,
+    ) -> Result<Option<Cow<'_, DataType>>, CanonicalizeError> {
+        Ok(Some(match identity {
+            Type::Builtin(builtin) => Cow::Owned(data_type(&builtin.to_string())),
+            Type::Catalog(handle) => Cow::Borrowed(*handle),
+        }))
     }
 
     fn column_reference(&self, occurrence: &Expr) -> Result<Option<&[Ident]>, CanonicalizeError> {
@@ -63,123 +123,6 @@ impl SemanticContext for Evidence<'_> {
         if self.strict {
             return Err(CanonicalizeError::Unsupported(
                 "foreign column occurrence".into(),
-            ));
-        }
-        Ok(None)
-    }
-
-    fn operator_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<OperatorCoercions<'_>>, CanonicalizeError> {
-        if let Some((_, coercions)) = self
-            .operators
-            .iter()
-            .find(|(node, _)| ptr::eq(*node, occurrence))
-        {
-            return Ok(Some(OperatorCoercions {
-                left: coercions.left,
-                right: coercions.right,
-            }));
-        }
-        if self.strict {
-            return Err(CanonicalizeError::Unsupported(
-                "foreign operator occurrence".into(),
-            ));
-        }
-        Ok(None)
-    }
-
-    fn membership_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<MembershipCoercions<'_>>, CanonicalizeError> {
-        if let Some((_, membership)) = self
-            .memberships
-            .iter()
-            .find(|(node, _)| ptr::eq(*node, occurrence))
-        {
-            return Ok(Some(*membership));
-        }
-        if self.strict {
-            return Err(CanonicalizeError::Unsupported(
-                "foreign membership occurrence".into(),
-            ));
-        }
-        Ok(None)
-    }
-
-    fn pattern_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<PatternCoercions<'_>>, CanonicalizeError> {
-        if let Some((_, pattern)) = self
-            .patterns
-            .iter()
-            .find(|(node, _)| ptr::eq(*node, occurrence))
-        {
-            return Ok(Some(*pattern));
-        }
-        if self.strict {
-            return Err(CanonicalizeError::Unsupported(
-                "foreign pattern occurrence".into(),
-            ));
-        }
-        Ok(None)
-    }
-
-    fn range_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<RangeCoercions<'_>>, CanonicalizeError> {
-        if let Some((_, range)) = self
-            .ranges
-            .iter()
-            .find(|(node, _)| ptr::eq(*node, occurrence))
-        {
-            return Ok(Some(*range));
-        }
-        if self.strict {
-            return Err(CanonicalizeError::Unsupported(
-                "foreign range occurrence".into(),
-            ));
-        }
-        Ok(None)
-    }
-
-    fn quantified_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<QuantifiedCoercions<'_>>, CanonicalizeError> {
-        if let Some((_, quantified)) = self
-            .quantified
-            .iter()
-            .find(|(node, _)| ptr::eq(*node, occurrence))
-        {
-            return Ok(Some(*quantified));
-        }
-        if self.strict {
-            return Err(CanonicalizeError::Unsupported(
-                "foreign quantified occurrence".into(),
-            ));
-        }
-        Ok(None)
-    }
-
-    fn call_coercions(
-        &self,
-        occurrence: &Expr,
-    ) -> Result<Option<CallCoercions<'_>>, CanonicalizeError> {
-        if let Some((_, call)) = self
-            .calls
-            .iter()
-            .find(|(node, _)| ptr::eq(*node, occurrence))
-        {
-            return Ok(Some(*call));
-        }
-        if self.strict {
-            return Err(CanonicalizeError::Unsupported(
-                "foreign call occurrence".into(),
             ));
         }
         Ok(None)
@@ -200,40 +143,273 @@ impl SemanticContext for Evidence<'_> {
         }
         Ok(None)
     }
+}
 
-    fn constructor_cast(
-        &self,
+impl<'a> Context for Evidence<'a> {
+    type Reference = ();
+    type Type = &'a DataType;
+    type Operator = BinaryOperator;
+    type Function = &'a DataType;
+    type Cast = &'a DataType;
+    type OperatorFamily = ();
+    type Error = CanonicalizeError;
+
+    fn expression(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<evaluate::Evaluation<Self::Type>>, Self::Error> {
+        Ok(self
+            .evaluations
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, expression))
+            .map(|(_, value)| value.clone()))
+    }
+
+    fn explicit_cast(
+        &mut self,
+        expression: &Expr,
+        _: &Type<Self::Type>,
+    ) -> Result<Option<Coercion<'a>>, Self::Error> {
+        Ok(self
+            .explicit_casts
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, expression))
+            .map(|(_, plan)| plan.clone()))
+    }
+
+    fn operator(
+        &mut self,
+        handle: &BinaryOperator,
+    ) -> Result<
+        Option<OperatorDescription<BinaryOperator, &'a DataType, (), &'a DataType>>,
+        Self::Error,
+    > {
+        Ok(Some(OperatorDescription::builtin(
+            handle.clone(),
+            Type::Builtin(BuiltinType::Boolean),
+        )))
+    }
+
+    fn cast(
+        &mut self,
+        handle: &Self::Cast,
+        _: Option<i32>,
+    ) -> Result<Option<evaluate::CastDescription<Self::Function>>, Self::Error> {
+        Ok(Some(match evaluate::builtin_type(handle) {
+            Some(target) => evaluate::CastDescription::Builtin {
+                source: BuiltinType::Text,
+                target,
+            },
+            None => evaluate::CastDescription::Function {
+                function: *handle,
+                arity: evaluate::CastFunctionArity::Value,
+            },
+        }))
+    }
+
+    fn function(
+        &mut self,
+        handle: &Self::Function,
+    ) -> Result<Option<Callee<Self::Type>>, Self::Error> {
+        Ok(Some(Callee::new(
+            None,
+            evaluate::NullInput::Strict,
+            evaluate::NullResult::OnlyOnNullInput,
+            evaluate::Volatility::Immutable,
+            evaluate::CalleeKind::Normal,
+            Type::Catalog(*handle),
+            false,
+            false,
+            false,
+            0,
+        )))
+    }
+
+    fn reference(
+        &mut self,
+        _: &Expr,
+    ) -> Result<Option<Resolved<(), &'a DataType>>, CanonicalizeError> {
+        Ok(None)
+    }
+
+    fn callees(&mut self, _: &Function) -> Result<Vec<Callee<&'a DataType>>, CanonicalizeError> {
+        Ok(Vec::new())
+    }
+
+    fn operator_coercions(
+        &mut self,
         occurrence: &Expr,
-    ) -> Result<Option<&[Option<Conversion<'_>>]>, CanonicalizeError> {
-        if let Some((_, conversions)) = self
-            .constructors
+    ) -> Result<Option<OperatorCoercions<'a>>, CanonicalizeError> {
+        if let Some((_, coercions)) = self
+            .operators
             .iter()
             .find(|(node, _)| ptr::eq(*node, occurrence))
         {
-            return Ok(*conversions);
+            let mut coercions = coercions.clone();
+            if let Expr::BinaryOp { op, .. } = occurrence {
+                coercions.operator = op.clone();
+            }
+            return Ok(Some(coercions));
         }
         if self.strict {
             return Err(CanonicalizeError::Unsupported(
-                "foreign constructor cast occurrence".into(),
+                "foreign operator occurrence".into(),
             ));
         }
         Ok(None)
     }
 
-    fn identity_cast(&self, occurrence: &Expr) -> Result<bool, CanonicalizeError> {
-        if let Some((_, identity)) = self
-            .identities
+    fn membership_coercions(
+        &mut self,
+        occurrence: &Expr,
+    ) -> Result<Option<MembershipCoercions<'a>>, CanonicalizeError> {
+        if let Some((_, membership)) = self
+            .memberships
             .iter()
             .find(|(node, _)| ptr::eq(*node, occurrence))
         {
-            return Ok(*identity);
+            let mut membership = membership.clone();
+            if let Expr::In { negated, .. } = occurrence {
+                let operator = if *negated {
+                    BinaryOperator::NotEq
+                } else {
+                    BinaryOperator::Eq
+                };
+                if let Some(array) = &mut membership.array {
+                    array.comparison.operator = operator.clone();
+                }
+                for element in &mut membership.elements {
+                    if let MembershipElement::Comparison(comparison) = element {
+                        comparison.operator = operator.clone();
+                    }
+                }
+            }
+            return Ok(Some(membership));
         }
         if self.strict {
             return Err(CanonicalizeError::Unsupported(
-                "foreign identity cast occurrence".into(),
+                "foreign membership occurrence".into(),
             ));
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    fn pattern_coercions(
+        &mut self,
+        occurrence: &Expr,
+    ) -> Result<Option<PatternCoercions<'a>>, CanonicalizeError> {
+        if let Some((_, pattern)) = self
+            .patterns
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            let mut pattern = pattern.clone();
+            pattern.operator = match occurrence {
+                Expr::Like { negated: false, .. } => BinaryOperator::PGLikeMatch,
+                Expr::Like { negated: true, .. } => BinaryOperator::PGNotLikeMatch,
+                Expr::ILike { negated: false, .. } => BinaryOperator::PGILikeMatch,
+                Expr::ILike { negated: true, .. } => BinaryOperator::PGNotILikeMatch,
+                Expr::SimilarTo { negated: false, .. } => BinaryOperator::PGRegexMatch,
+                Expr::SimilarTo { negated: true, .. } => BinaryOperator::PGRegexNotMatch,
+                _ => unreachable!("expected pattern match"),
+            };
+            if matches!(occurrence, Expr::SimilarTo { .. }) || pattern.escape.is_some() {
+                pattern.escape_function = Some(&DataType::Text);
+            }
+            return Ok(Some(pattern));
+        }
+        if self.strict {
+            return Err(CanonicalizeError::Unsupported(
+                "foreign pattern occurrence".into(),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn range_coercions(
+        &mut self,
+        occurrence: &Expr,
+    ) -> Result<Option<RangeCoercions<'a>>, CanonicalizeError> {
+        if let Some((_, range)) = self
+            .ranges
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            let mut range = range.clone();
+            if let Expr::Between { negated, .. } = occurrence {
+                range.low.operator = if *negated {
+                    BinaryOperator::Lt
+                } else {
+                    BinaryOperator::GtEq
+                };
+                range.high.operator = if *negated {
+                    BinaryOperator::Gt
+                } else {
+                    BinaryOperator::LtEq
+                };
+            }
+            return Ok(Some(range));
+        }
+        if self.strict {
+            return Err(CanonicalizeError::Unsupported(
+                "foreign range occurrence".into(),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn quantified_coercions(
+        &mut self,
+        occurrence: &Expr,
+    ) -> Result<Option<QuantifiedCoercions<'a>>, CanonicalizeError> {
+        if let Some((_, quantified)) = self
+            .quantified
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            let mut quantified = quantified.clone();
+            if let Expr::AnyOp { compare_op, .. } | Expr::AllOp { compare_op, .. } = occurrence {
+                match &mut quantified {
+                    QuantifiedCoercions::Scalar { comparison, .. } => {
+                        comparison.operator = compare_op.clone();
+                    }
+                    QuantifiedCoercions::Row(comparisons) => {
+                        for comparison in comparisons.iter_mut().flatten() {
+                            comparison.operator = compare_op.clone();
+                        }
+                    }
+                }
+            }
+            return Ok(Some(quantified));
+        }
+        if self.strict {
+            return Err(CanonicalizeError::Unsupported(
+                "foreign quantified occurrence".into(),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn call_resolution(
+        &mut self,
+        occurrence: &Expr,
+    ) -> Result<
+        Option<evaluate::CallResolution<&'a DataType, &'a DataType, &'a DataType>>,
+        CanonicalizeError,
+    > {
+        if let Some((_, call)) = self
+            .calls
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            return Ok(Some(evaluate::CallResolution::Function(call.clone())));
+        }
+        if self.strict {
+            return Err(CanonicalizeError::Unsupported(
+                "foreign call occurrence".into(),
+            ));
+        }
+        Ok(None)
     }
 }
 
@@ -294,8 +470,10 @@ fn reference(parts: &[&str]) -> Vec<Ident> {
     parts.iter().map(|part| Ident::new(*part)).collect()
 }
 
-fn normalize(context: &dyn SemanticContext) -> Result<String, CanonicalizeError> {
-    Canonicalizer::new(&PostgreSqlDialect {}).normalize_with_context(context)
+fn normalize(context: &mut Evidence<'_>) -> Result<String, CanonicalizeError> {
+    Canonicalizer::new(&PostgreSqlDialect {})
+        .normalize_with_context(context.root, context, Site::Check)
+        .map(|canonical| canonical.text().to_owned())
 }
 
 #[test]
@@ -303,48 +481,50 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
     let source = parse("lower(role) = 'admin'");
     let catalog = parse("lower(role) = 'admin'::TEXT");
     let text = data_type("TEXT");
-    let source_context = Evidence {
+    let mut source_context = Evidence {
         root: &source,
         columns: vec![(argument(operands(&source).0), reference(&["dm", "role"]))],
-        operators: vec![(
-            &source,
-            OperatorCoercions {
-                left: None,
-                right: Some(Conversion::Cast(&text)),
-            },
-        )],
+        operators: vec![(&source, comparison(None, Some(cast(&text))))],
         memberships: Vec::new(),
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
-        calls: vec![(operands(&source).0, CallCoercions { arguments: &[None] })],
+        calls: vec![(
+            operands(&source).0,
+            CallCoercions {
+                parameters: None,
+                function: &DataType::Text,
+                arguments: vec![None],
+            },
+        )],
         casts: Vec::new(),
-        constructors: Vec::new(),
-        identities: Vec::new(),
+        evaluations: Vec::new(),
+        explicit_casts: Vec::new(),
         strict: true,
     };
-    let catalog_context = Evidence {
+    let mut catalog_context = Evidence {
         root: &catalog,
         columns: vec![(argument(operands(&catalog).0), reference(&["dm", "role"]))],
-        operators: vec![(
-            &catalog,
-            OperatorCoercions {
-                left: None,
-                right: None,
-            },
-        )],
+        operators: vec![(&catalog, comparison(None, None))],
         memberships: Vec::new(),
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
-        calls: vec![(operands(&catalog).0, CallCoercions { arguments: &[None] })],
+        calls: vec![(
+            operands(&catalog).0,
+            CallCoercions {
+                parameters: None,
+                function: &DataType::Text,
+                arguments: vec![None],
+            },
+        )],
         casts: vec![(operands(&catalog).1, None)],
-        constructors: Vec::new(),
-        identities: vec![(operands(&catalog).1, false)],
+        evaluations: Vec::new(),
+        explicit_casts: Vec::new(),
         strict: true,
     };
-    let source = normalize(&source_context).unwrap();
-    let catalog = normalize(&catalog_context).unwrap();
+    let source = normalize(&mut source_context).unwrap();
+    let catalog = normalize(&mut catalog_context).unwrap();
     assert_eq!(source, "(lower(dm.role) = CAST('admin' AS TEXT))");
     assert_eq!(source, catalog);
     assert_eq!(hash_canonical(&source), hash_canonical(&catalog));
@@ -358,29 +538,17 @@ fn check_constraint_matches_postgresql_deparse_of_a_text_comparison() {
         panic!("expected parenthesized comparison")
     };
     let text = data_type("TEXT");
-    let declared_context = Evidence {
-        operators: vec![(
-            &declared,
-            OperatorCoercions {
-                left: None,
-                right: Some(Conversion::Cast(&text)),
-            },
-        )],
+    let mut declared_context = Evidence {
+        operators: vec![(&declared, comparison(None, Some(cast(&text))))],
         ..Evidence::empty(&declared)
     };
-    let deparsed_context = Evidence {
-        operators: vec![(
-            deparsed_comparison,
-            OperatorCoercions {
-                left: None,
-                right: None,
-            },
-        )],
+    let mut deparsed_context = Evidence {
+        operators: vec![(deparsed_comparison, comparison(None, None))],
         ..Evidence::empty(&deparsed)
     };
-    let declared = normalize(&declared_context).unwrap();
+    let declared = normalize(&mut declared_context).unwrap();
     assert_eq!(declared, "(s != CAST('' AS TEXT))");
-    assert_eq!(declared, normalize(&deparsed_context).unwrap());
+    assert_eq!(declared, normalize(&mut deparsed_context).unwrap());
 }
 
 #[test]
@@ -419,105 +587,107 @@ fn proved_postgresql_operators_match_their_deparse() {
     ] {
         let target = data_type(target);
         let declared = parse(declared);
-        let context = Evidence {
-            operators: vec![(
-                &declared,
-                OperatorCoercions {
-                    left: None,
-                    right: Some(Conversion::Cast(&target)),
-                },
-            )],
+        let mut context = Evidence {
+            operators: vec![(&declared, comparison(None, Some(cast(&target))))],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
     }
 }
 
 #[test]
 fn proved_pattern_matches_take_the_operators_postgresql_stores() {
     let text = data_type("TEXT");
-    let to_text = Some(Conversion::Cast(&text));
+    let to_text = Some(cast(&text));
     let pattern = PatternCoercions {
+        operator: BinaryOperator::PGLikeMatch,
+        escape_function: None,
         subject: None,
-        pattern: to_text,
+        pattern: to_text.clone(),
         escape: None,
     };
     let escaped = PatternCoercions {
-        escape: to_text,
-        ..pattern
+        escape: to_text.clone(),
+        ..pattern.clone()
     };
     let varchar = PatternCoercions {
-        subject: to_text,
-        ..pattern
+        subject: to_text.clone(),
+        ..pattern.clone()
     };
     for (declared, proof, deparsed, canonical) in [
         (
             "s LIKE 'a%'",
-            pattern,
+            pattern.clone(),
             "(s ~~ 'a%'::text)",
             "(s ~~ CAST('a%' AS TEXT))",
         ),
         (
             "s NOT LIKE 'a%'",
-            pattern,
+            pattern.clone(),
             "(s !~~ 'a%'::text)",
             "(s !~~ CAST('a%' AS TEXT))",
         ),
         (
             "s ILIKE 'a%'",
-            pattern,
+            pattern.clone(),
             "(s ~~* 'a%'::text)",
             "(s ~~* CAST('a%' AS TEXT))",
         ),
         (
             "s NOT ILIKE 'a%'",
-            pattern,
+            pattern.clone(),
             "(s !~~* 'a%'::text)",
             "(s !~~* CAST('a%' AS TEXT))",
         ),
         (
             "s LIKE 'a%' ESCAPE '#'",
-            escaped,
+            escaped.clone(),
             "(s ~~ like_escape('a%'::text, '#'::text))",
             "(s ~~ like_escape(CAST('a%' AS TEXT), CAST('#' AS TEXT)))",
         ),
         (
             "s SIMILAR TO 'a%'",
-            pattern,
+            pattern.clone(),
             "(s ~ similar_to_escape('a%'::text))",
             "(s ~ similar_to_escape(CAST('a%' AS TEXT)))",
         ),
         (
             "s NOT SIMILAR TO 'a%' ESCAPE '#'",
-            escaped,
+            escaped.clone(),
             "(s !~ similar_to_escape('a%'::text, '#'::text))",
             "(s !~ similar_to_escape(CAST('a%' AS TEXT), CAST('#' AS TEXT)))",
         ),
         (
             "vc LIKE 'a%'",
-            varchar,
+            varchar.clone(),
             "((vc)::text ~~ 'a%'::text)",
             "(CAST(vc AS TEXT) ~~ CAST('a%' AS TEXT))",
         ),
         (
             "s LIKE vc",
-            pattern,
+            pattern.clone(),
             "(s ~~ (vc)::text)",
             "(s ~~ CAST(vc AS TEXT))",
         ),
     ] {
         let declared = parse(declared);
-        let context = Evidence {
-            patterns: vec![(&declared, proof)],
+        let mut context = Evidence {
+            patterns: vec![(&declared, proof.clone())],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
     }
 }
 
@@ -532,51 +702,58 @@ fn a_proved_pattern_match_nested_in_a_check_keeps_its_grouping() {
         panic!("expected negation")
     };
     let proof = PatternCoercions {
+        operator: BinaryOperator::PGLikeMatch,
+        escape_function: None,
         subject: None,
-        pattern: Some(Conversion::Cast(&text)),
+        pattern: Some(cast(&text)),
         escape: None,
     };
-    let context = Evidence {
-        patterns: vec![(negated, proof), (right, proof)],
+    let mut context = Evidence {
+        patterns: vec![(negated, proof.clone()), (right, proof.clone())],
         ..Evidence::empty(&declared)
     };
     let deparsed = parse("((NOT (s ~~ 'a%'::text)) AND (s ~~ 'b%'::text))");
-    let declared = normalize(&context).unwrap();
+    let declared = normalize(&mut context).unwrap();
     assert_eq!(
         declared,
         "((NOT (s ~~ CAST('a%' AS TEXT))) AND (s ~~ CAST('b%' AS TEXT)))"
     );
-    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    assert_eq!(
+        declared,
+        normalize(&mut Evidence::empty(&deparsed)).unwrap()
+    );
 }
 
 #[test]
 fn inconsistent_pattern_proofs_are_refused() {
     let text = data_type("TEXT");
     let escape_without_clause = PatternCoercions {
+        operator: BinaryOperator::PGLikeMatch,
+        escape_function: None,
         subject: None,
         pattern: None,
-        escape: Some(Conversion::Cast(&text)),
+        escape: Some(cast(&text)),
     };
     let plain = PatternCoercions {
         escape: None,
-        ..escape_without_clause
+        ..escape_without_clause.clone()
     };
     for (sql, proof) in [
-        ("s LIKE 'a%'", escape_without_clause),
-        ("s SIMILAR TO 'a%'", escape_without_clause),
-        ("s LIKE ANY ('a%', 'b%')", plain),
+        ("s LIKE 'a%'", escape_without_clause.clone()),
+        ("s SIMILAR TO 'a%'", escape_without_clause.clone()),
+        ("s LIKE ANY ('a%', 'b%')", plain.clone()),
     ] {
         let root = Parser::new(&sqlparser::dialect::SnowflakeDialect {})
             .try_with_sql(sql)
             .unwrap()
             .parse_expr()
             .unwrap();
-        let context = Evidence {
-            patterns: vec![(&root, proof)],
+        let mut context = Evidence {
+            patterns: vec![(&root, proof.clone())],
             ..Evidence::empty(&root)
         };
         assert!(matches!(
-            normalize(&context),
+            normalize(&mut context),
             Err(CanonicalizeError::Unsupported(_))
         ));
     }
@@ -585,24 +762,14 @@ fn inconsistent_pattern_proofs_are_refused() {
 #[test]
 fn proved_ranges_compare_each_bound_as_postgresql_stores_it() {
     let (numeric, text) = (data_type("NUMERIC"), data_type("TEXT"));
-    let minus_one = parse("'-1'::INTEGER");
-    let unconverted = OperatorCoercions {
-        left: None,
-        right: None,
-    };
-    let to_text = OperatorCoercions {
-        left: Some(Conversion::Cast(&text)),
-        right: Some(Conversion::Cast(&text)),
-    };
+    let unconverted = comparison(None, None);
+    let to_text = comparison(Some(cast(&text)), Some(cast(&text)));
     for (declared, proof, deparsed, canonical) in [
         (
             "n BETWEEN 1 AND 10.5",
             RangeCoercions {
-                low: OperatorCoercions {
-                    left: None,
-                    right: Some(Conversion::Cast(&numeric)),
-                },
-                high: unconverted,
+                low: comparison(None, Some(cast(&numeric))),
+                high: unconverted.clone(),
             },
             "((n >= (1)::numeric) AND (n <= 10.5))",
             "((n >= CAST(1 AS NUMERIC)) AND (n <= 10.5))",
@@ -610,8 +777,8 @@ fn proved_ranges_compare_each_bound_as_postgresql_stores_it() {
         (
             "v NOT BETWEEN 1 AND g",
             RangeCoercions {
-                low: unconverted,
-                high: unconverted,
+                low: unconverted.clone(),
+                high: unconverted.clone(),
             },
             "((v < 1) OR (v > g))",
             "((v < 1) OR (v > g))",
@@ -619,8 +786,8 @@ fn proved_ranges_compare_each_bound_as_postgresql_stores_it() {
         (
             "vc NOT BETWEEN 'a' AND 'z'",
             RangeCoercions {
-                low: to_text,
-                high: to_text,
+                low: to_text.clone(),
+                high: to_text.clone(),
             },
             "(((vc)::text < 'a'::text) OR ((vc)::text > 'z'::text))",
             "((CAST(vc AS TEXT) < CAST('a' AS TEXT)) OR (CAST(vc AS TEXT) > CAST('z' AS TEXT)))",
@@ -628,39 +795,33 @@ fn proved_ranges_compare_each_bound_as_postgresql_stores_it() {
         (
             "v BETWEEN -1 AND 2",
             RangeCoercions {
-                low: OperatorCoercions {
-                    left: None,
-                    right: Some(Conversion::Constant(&minus_one)),
-                },
-                high: unconverted,
+                low: comparison(None, Some(integer_constant())),
+                high: unconverted.clone(),
             },
             "((v >= '-1'::integer) AND (v <= 2))",
             "((v >= CAST('-1' AS INTEGER)) AND (v <= 2))",
         ),
     ] {
         let declared = parse(declared);
-        let context = Evidence {
-            ranges: vec![(&declared, proof)],
+        let mut context = Evidence {
+            ranges: vec![(&declared, proof.clone())],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
     }
 }
 
 #[test]
 fn a_proved_range_nested_in_a_check_keeps_its_grouping() {
     let unconverted = RangeCoercions {
-        low: OperatorCoercions {
-            left: None,
-            right: None,
-        },
-        high: OperatorCoercions {
-            left: None,
-            right: None,
-        },
+        low: comparison(None, None),
+        high: comparison(None, None),
     };
     for (declared, deparsed, canonical) in [
         (
@@ -681,25 +842,31 @@ fn a_proved_range_nested_in_a_check_keeps_its_grouping() {
         let (Expr::UnaryOp { expr: range, .. } | Expr::Nested(range)) = left.as_ref() else {
             panic!("expected a negated or parenthesized range")
         };
-        let context = Evidence {
-            ranges: vec![(range, unconverted)],
+        let mut context = Evidence {
+            ranges: vec![(range, unconverted.clone())],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
     }
 }
 
 #[test]
 fn boolean_connectives_are_never_asked_for_operand_conversions() {
     let root = parse("TRUE AND (FALSE OR TRUE)");
-    let context = Evidence {
+    let mut context = Evidence {
         strict: true,
         ..Evidence::empty(&root)
     };
-    assert_eq!(normalize(&context).unwrap(), "(true AND (false OR true))");
+    assert_eq!(
+        normalize(&mut context).unwrap(),
+        "(true AND (false OR true))"
+    );
 }
 
 /// Canonicalizes `declared` with `membership` proved for its root `IN` list and asserts that
@@ -710,31 +877,33 @@ fn reconcile_membership(
     deparsed: &str,
 ) -> String {
     let declared = parse(declared);
-    let context = Evidence {
+    let mut context = Evidence {
         memberships: vec![(&declared, membership)],
         ..Evidence::empty(&declared)
     };
-    let canonical = normalize(&context).unwrap();
+    let canonical = normalize(&mut context).unwrap();
     let deparsed = parse(deparsed);
-    assert_eq!(canonical, normalize(&Evidence::empty(&deparsed)).unwrap());
+    assert_eq!(
+        canonical,
+        normalize(&mut Evidence::empty(&deparsed)).unwrap()
+    );
     canonical
 }
 
-fn in_array(conversion: Option<Conversion<'_>>) -> MembershipElement<'_> {
+fn in_array(conversion: Option<Coercion<'_>>) -> MembershipElement<'_> {
     MembershipElement::Array(conversion)
 }
 
-fn compared<'a>(
-    left: Option<Conversion<'a>>,
-    right: Option<Conversion<'a>>,
-) -> MembershipElement<'a> {
-    MembershipElement::Comparison(OperatorCoercions { left, right })
+fn compared<'a>(left: Option<Coercion<'a>>, right: Option<Coercion<'a>>) -> MembershipElement<'a> {
+    MembershipElement::Comparison(comparison(left, right))
 }
 
-const PLAIN_ARRAY: Option<ArrayCoercions<'static>> = Some(ArrayCoercions {
-    left: None,
-    array: None,
-});
+fn plain_array() -> Option<ArrayCoercions<'static>> {
+    Some(ArrayCoercions {
+        comparison: comparison(None, None),
+        array: None,
+    })
+}
 
 #[test]
 fn proved_in_lists_match_postgresql_array_comparisons() {
@@ -742,16 +911,15 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
     let varchar = data_type("CHARACTER VARYING");
     let text_array = data_type("TEXT[]");
     let bpchar = data_type("bpchar");
-    let (one, two, minus_one) = (parse("1"), parse("2"), parse("'-1'::INTEGER"));
-    let to_text = Some(Conversion::Cast(&text));
-    let text_pair = [in_array(to_text), in_array(to_text)];
+    let to_text = Some(cast(&text));
+    let text_pair = [in_array(to_text.clone()), in_array(to_text.clone())];
 
     assert_eq!(
         reconcile_membership(
             "s IN ('a', 'b')",
             MembershipCoercions {
-                array: PLAIN_ARRAY,
-                elements: &text_pair,
+                array: plain_array(),
+                elements: text_pair.to_vec(),
             },
             "(s = ANY (ARRAY['a'::text, 'b'::text]))",
         ),
@@ -761,42 +929,46 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
         reconcile_membership(
             "s NOT IN ('a', 'b')",
             MembershipCoercions {
-                array: PLAIN_ARRAY,
-                elements: &text_pair,
+                array: plain_array(),
+                elements: text_pair.to_vec(),
             },
             "(s <> ALL (ARRAY['a'::text, 'b'::text]))",
         ),
         "s != ALL(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])"
     );
-    let to_varchar = Some(Conversion::Cast(&varchar));
+    let to_varchar = Some(cast(&varchar));
     assert_eq!(
         reconcile_membership(
             "v IN ('a', 'b')",
             MembershipCoercions {
                 array: Some(ArrayCoercions {
-                    left: to_text,
-                    array: Some(&text_array),
+                    comparison: comparison(to_text.clone(), None),
+                    array: Some(cast(&text_array)),
                 }),
-                elements: &[in_array(to_varchar), in_array(to_varchar)],
+                elements: vec![in_array(to_varchar.clone()), in_array(to_varchar.clone())],
             },
             "((v)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))",
         ),
         "CAST(v AS TEXT) = ANY(CAST(ARRAY[CAST('a' AS CHARACTER VARYING), CAST('b' AS CHARACTER VARYING)] AS TEXT[]))"
     );
-    let to_bpchar = Some(Conversion::Cast(&bpchar));
+    let to_bpchar = Some(cast(&bpchar));
     reconcile_membership(
         "c IN ('a', 'b')",
         MembershipCoercions {
-            array: PLAIN_ARRAY,
-            elements: &[in_array(to_bpchar), in_array(to_bpchar)],
+            array: plain_array(),
+            elements: vec![in_array(to_bpchar.clone()), in_array(to_bpchar.clone())],
         },
         "(c = ANY (ARRAY['a'::bpchar, 'b'::bpchar]))",
     );
     reconcile_membership(
         "s IN ('a', 'b', NULL)",
         MembershipCoercions {
-            array: PLAIN_ARRAY,
-            elements: &[in_array(to_text), in_array(to_text), in_array(to_text)],
+            array: plain_array(),
+            elements: vec![
+                in_array(to_text.clone()),
+                in_array(to_text.clone()),
+                in_array(to_text.clone()),
+            ],
         },
         "(s = ANY (ARRAY['a'::text, 'b'::text, NULL::text]))",
     );
@@ -804,8 +976,8 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
         reconcile_membership(
             "i IN (1, 2)",
             MembershipCoercions {
-                array: PLAIN_ARRAY,
-                elements: &[in_array(None), in_array(None)],
+                array: plain_array(),
+                elements: vec![in_array(None), in_array(None)],
             },
             "(i = ANY (ARRAY[1, 2]))",
         ),
@@ -814,10 +986,10 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
     reconcile_membership(
         "i IN ('1', '2')",
         MembershipCoercions {
-            array: PLAIN_ARRAY,
-            elements: &[
-                in_array(Some(Conversion::Constant(&one))),
-                in_array(Some(Conversion::Constant(&two))),
+            array: plain_array(),
+            elements: vec![
+                in_array(Some(literal(BuiltinType::Integer))),
+                in_array(Some(literal(BuiltinType::Integer))),
             ],
         },
         "(i = ANY (ARRAY[1, 2]))",
@@ -826,11 +998,8 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
         reconcile_membership(
             "i IN (-1, 2)",
             MembershipCoercions {
-                array: PLAIN_ARRAY,
-                elements: &[
-                    in_array(Some(Conversion::Constant(&minus_one))),
-                    in_array(None)
-                ],
+                array: plain_array(),
+                elements: vec![in_array(Some(integer_constant())), in_array(None)],
             },
             "(i = ANY (ARRAY['-1'::integer, 2]))",
         ),
@@ -841,14 +1010,13 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
 #[test]
 fn proved_in_lists_match_postgresql_comparison_chains() {
     let text = data_type("TEXT");
-    let seven = parse("7");
-    let to_text = Some(Conversion::Cast(&text));
+    let to_text = Some(cast(&text));
     assert_eq!(
         reconcile_membership(
             "s IN ('a')",
             MembershipCoercions {
                 array: None,
-                elements: &[compared(None, to_text)],
+                elements: vec![compared(None, to_text.clone())],
             },
             "(s = 'a'::text)",
         ),
@@ -858,7 +1026,7 @@ fn proved_in_lists_match_postgresql_comparison_chains() {
         "i IN ('7')",
         MembershipCoercions {
             array: None,
-            elements: &[compared(None, Some(Conversion::Constant(&seven)))],
+            elements: vec![compared(None, Some(literal(BuiltinType::Integer)))],
         },
         "(i = 7)",
     );
@@ -867,8 +1035,8 @@ fn proved_in_lists_match_postgresql_comparison_chains() {
             "s IN ('a', u, w)",
             MembershipCoercions {
                 array: None,
-                elements: &[
-                    compared(None, to_text),
+                elements: vec![
+                    compared(None, to_text.clone()),
                     compared(None, None),
                     compared(None, None)
                 ],
@@ -881,12 +1049,12 @@ fn proved_in_lists_match_postgresql_comparison_chains() {
         reconcile_membership(
             "s IN ('a', 'b', u, 'c', w)",
             MembershipCoercions {
-                array: PLAIN_ARRAY,
-                elements: &[
-                    in_array(to_text),
-                    in_array(to_text),
+                array: plain_array(),
+                elements: vec![
+                    in_array(to_text.clone()),
+                    in_array(to_text.clone()),
                     compared(None, None),
-                    in_array(to_text),
+                    in_array(to_text.clone()),
                     compared(None, None),
                 ],
             },
@@ -899,7 +1067,7 @@ fn proved_in_lists_match_postgresql_comparison_chains() {
             "s NOT IN ('a', u)",
             MembershipCoercions {
                 array: None,
-                elements: &[compared(None, to_text), compared(None, None)],
+                elements: vec![compared(None, to_text.clone()), compared(None, None)],
             },
             "((s <> 'a'::text) AND (s <> u))",
         ),
@@ -910,7 +1078,10 @@ fn proved_in_lists_match_postgresql_comparison_chains() {
             "v IN ('a', u)",
             MembershipCoercions {
                 array: None,
-                elements: &[compared(to_text, to_text), compared(to_text, None)],
+                elements: vec![
+                    compared(to_text.clone(), to_text.clone()),
+                    compared(to_text.clone(), None)
+                ],
             },
             "(((v)::text = 'a'::text) OR ((v)::text = u))",
         ),
@@ -920,7 +1091,7 @@ fn proved_in_lists_match_postgresql_comparison_chains() {
         "i IN (j, 1)",
         MembershipCoercions {
             array: None,
-            elements: &[compared(None, None), compared(None, None)],
+            elements: vec![compared(None, None), compared(None, None)],
         },
         "((i = j) OR (i = 1))",
     );
@@ -929,145 +1100,111 @@ fn proved_in_lists_match_postgresql_comparison_chains() {
 #[test]
 fn a_proved_in_list_nested_in_a_check_keeps_the_deparsed_grouping() {
     let text = data_type("TEXT");
-    let to_text = Some(Conversion::Cast(&text));
-    let elements = [in_array(to_text), in_array(to_text)];
+    let to_text = Some(cast(&text));
+    let elements = [in_array(to_text.clone()), in_array(to_text.clone())];
     let declared = parse("v > 0 AND s IN ('a', 'b')");
     let (_, membership) = operands(&declared);
-    let context = Evidence {
+    let mut context = Evidence {
         memberships: vec![(
             membership,
             MembershipCoercions {
-                array: PLAIN_ARRAY,
-                elements: &elements,
+                array: plain_array(),
+                elements: elements.to_vec(),
             },
         )],
         ..Evidence::empty(&declared)
     };
     let deparsed = parse("((v > 0) AND (s = ANY (ARRAY['a'::text, 'b'::text])))");
-    let declared = normalize(&context).unwrap();
+    let declared = normalize(&mut context).unwrap();
     assert_eq!(
         declared,
         "((v > 0) AND (s = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])))"
     );
-    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    assert_eq!(
+        declared,
+        normalize(&mut Evidence::empty(&deparsed)).unwrap()
+    );
 }
 
 #[test]
 fn a_folded_literal_comparison_matches_its_deparse() {
     let declared = parse("i = '7'");
-    let seven = parse("7");
-    let context = Evidence {
+    let mut context = Evidence {
         operators: vec![(
             &declared,
-            OperatorCoercions {
-                left: None,
-                right: Some(Conversion::Constant(&seven)),
-            },
+            comparison(None, Some(literal(BuiltinType::Integer))),
         )],
         ..Evidence::empty(&declared)
     };
     let deparsed = parse("(i = 7)");
-    let declared = normalize(&context).unwrap();
+    let declared = normalize(&mut context).unwrap();
     assert_eq!(declared, "(i = 7)");
-    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
-}
-
-#[test]
-fn a_converted_folded_number_takes_the_cast_of_its_cast_postgresql_stores() {
-    let constant = parse("('-1'::integer)::numeric");
-    let to_constant = Some(Conversion::Constant(&constant));
-    let declared = parse("n = -1");
-    let context = Evidence {
-        operators: vec![(
-            &declared,
-            OperatorCoercions {
-                left: None,
-                right: to_constant,
-            },
-        )],
-        ..Evidence::empty(&declared)
-    };
-    let canonical = normalize(&context).unwrap();
-    assert_eq!(canonical, "(n = CAST(CAST('-1' AS INTEGER) AS NUMERIC))");
-    let deparsed = parse("(n = ('-1'::integer)::numeric)");
-    assert_eq!(canonical, normalize(&Evidence::empty(&deparsed)).unwrap());
-
-    let array = "(n = ANY (ARRAY[('-1'::integer)::numeric, 2.5]))";
     assert_eq!(
-        reconcile_membership(
-            "n IN (-1, 2.5)",
-            MembershipCoercions {
-                array: PLAIN_ARRAY,
-                elements: &[in_array(to_constant), in_array(None)],
-            },
-            array,
-        ),
-        "n = ANY(ARRAY[CAST(CAST('-1' AS INTEGER) AS NUMERIC), 2.5])"
-    );
-    reconcile_quantified(
-        "n = ANY (ARRAY[-1, 2.5])",
-        QuantifiedCoercions {
-            left: QuantifiedOperand::Value(None),
-            elements: QuantifiedElements::Constructor(&[to_constant, None]),
-            array: None,
-        },
-        array,
+        declared,
+        normalize(&mut Evidence::empty(&deparsed)).unwrap()
     );
 }
 
 #[test]
 fn a_conversion_goes_under_the_collation_as_postgresql_applies_it() {
     let text = data_type("TEXT");
-    let to_text = Some(Conversion::Cast(&text));
-    let one = parse("1");
-    let to_one = Some(Conversion::Constant(&one));
+    let to_text = Some(cast(&text));
+    let to_one = Some(literal(BuiltinType::Integer));
     for (declared, left, right, deparsed, canonical) in [
         (
             "s = 'a' COLLATE \"C\"",
             None,
-            to_text,
+            to_text.clone(),
             "(s = ('a'::text COLLATE \"C\"))",
             "(s = (CAST('a' AS TEXT) COLLATE \"C\"))",
         ),
         (
             "s = (('a') COLLATE \"C\")",
             None,
-            to_text,
+            to_text.clone(),
             "(s = ('a'::text COLLATE \"C\"))",
             "(s = (CAST('a' AS TEXT) COLLATE \"C\"))",
         ),
         (
             "vc = ('a' COLLATE \"C\")",
-            to_text,
-            to_text,
+            to_text.clone(),
+            to_text.clone(),
             "((vc)::text = ('a'::text COLLATE \"C\"))",
             "(CAST(vc AS TEXT) = (CAST('a' AS TEXT) COLLATE \"C\"))",
         ),
-        ("v = '1' COLLATE \"C\"", None, to_one, "(v = 1)", "(v = 1)"),
+        (
+            "v = '1' COLLATE \"C\"",
+            None,
+            to_one.clone(),
+            "(v = 1)",
+            "(v = 1)",
+        ),
     ] {
         let declared = parse(declared);
-        let context = Evidence {
-            operators: vec![(&declared, OperatorCoercions { left, right })],
+        let mut context = Evidence {
+            operators: vec![(&declared, comparison(left, right))],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
     }
 }
 
 #[test]
 fn an_in_list_element_converts_under_its_collation() {
     let text = data_type("TEXT");
-    let to_text = Some(Conversion::Cast(&text));
-    let (one, two) = (parse("1"), parse("2"));
+    let to_text = Some(cast(&text));
     assert_eq!(
         reconcile_membership(
             "s IN ('a' COLLATE \"C\", 'b')",
             MembershipCoercions {
-                array: PLAIN_ARRAY,
-                elements: &[in_array(to_text), in_array(to_text)],
+                array: plain_array(),
+                elements: vec![in_array(to_text.clone()), in_array(to_text.clone())],
             },
             "(s = ANY (ARRAY[('a'::text COLLATE \"C\"), 'b'::text]))",
         ),
@@ -1076,10 +1213,10 @@ fn an_in_list_element_converts_under_its_collation() {
     reconcile_membership(
         "v IN ('1' COLLATE \"C\", '2')",
         MembershipCoercions {
-            array: PLAIN_ARRAY,
-            elements: &[
-                in_array(Some(Conversion::Constant(&one))),
-                in_array(Some(Conversion::Constant(&two))),
+            array: plain_array(),
+            elements: vec![
+                in_array(Some(literal(BuiltinType::Integer))),
+                in_array(Some(literal(BuiltinType::Integer))),
             ],
         },
         "(v = ANY (ARRAY[1, 2]))",
@@ -1089,8 +1226,7 @@ fn an_in_list_element_converts_under_its_collation() {
 #[test]
 fn inconsistent_membership_proofs_are_refused() {
     let text = data_type("TEXT");
-    let one = parse("1");
-    let to_text = Some(Conversion::Cast(&text));
+    let to_text = Some(cast(&text));
     let root = parse("s IN ('a', u)");
     let empty = Expr::In {
         expr: Box::new(parse("s")),
@@ -1103,47 +1239,37 @@ fn inconsistent_membership_proofs_are_refused() {
             &root,
             MembershipCoercions {
                 array: None,
-                elements: &[compared(None, to_text)],
+                elements: vec![compared(None, to_text.clone())],
             },
         ),
         (
             &root,
             MembershipCoercions {
                 array: None,
-                elements: &[in_array(to_text), compared(None, None)],
+                elements: vec![in_array(to_text.clone()), compared(None, None)],
             },
         ),
         (
             &root,
             MembershipCoercions {
-                array: PLAIN_ARRAY,
-                elements: &[compared(None, to_text), compared(None, None)],
-            },
-        ),
-        (
-            &root,
-            MembershipCoercions {
-                array: None,
-                elements: &[
-                    compared(None, to_text),
-                    compared(None, Some(Conversion::Constant(&one))),
-                ],
+                array: plain_array(),
+                elements: vec![compared(None, to_text.clone()), compared(None, None)],
             },
         ),
         (
             &empty,
             MembershipCoercions {
                 array: None,
-                elements: &[],
+                elements: vec![],
             },
         ),
     ] {
-        let context = Evidence {
+        let mut context = Evidence {
             memberships: vec![(root, membership)],
             ..Evidence::empty(root)
         };
         assert!(matches!(
-            normalize(&context),
+            normalize(&mut context),
             Err(CanonicalizeError::Unsupported(_))
         ));
     }
@@ -1157,13 +1283,16 @@ fn reconcile_quantified(
     deparsed: &str,
 ) -> String {
     let declared = parse(declared);
-    let context = Evidence {
-        quantified: vec![(&declared, coercions)],
+    let mut context = Evidence {
+        quantified: vec![(&declared, coercions.clone())],
         ..Evidence::empty(&declared)
     };
-    let canonical = normalize(&context).unwrap();
+    let canonical = normalize(&mut context).unwrap();
     let deparsed = parse(deparsed);
-    assert_eq!(canonical, normalize(&Evidence::empty(&deparsed)).unwrap());
+    assert_eq!(
+        canonical,
+        normalize(&mut Evidence::empty(&deparsed)).unwrap()
+    );
     canonical
 }
 
@@ -1172,19 +1301,19 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     // A proof may spell a target with any keyword PostgreSQL reads as the same type.
     let (text, varchar, bpchar) = (data_type("TEXT"), data_type("VARCHAR"), data_type("bpchar"));
     let (text_array, bpchar_array) = (data_type("TEXT[]"), data_type("bpchar[]"));
-    let to_text = Some(Conversion::Cast(&text));
-    let to_varchar = Some(Conversion::Cast(&varchar));
-    let to_bpchar = Some(Conversion::Cast(&bpchar));
-    let to_text_array = Some(Conversion::Cast(&text_array));
-    let to_bpchar_array = Some(Conversion::Cast(&bpchar_array));
+    let to_text = Some(cast(&text));
+    let to_varchar = Some(cast(&varchar));
+    let to_bpchar = Some(cast(&bpchar));
+    let to_text_array = Some(cast(&text_array));
+    let to_bpchar_array = Some(cast(&bpchar_array));
 
     assert_eq!(
         reconcile_quantified(
             "c = ANY (ARRAY['ab '::varchar, 'x'])",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::Constructor(&[None, to_varchar]),
-                array: to_bpchar_array,
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Constructor(vec![None, to_varchar.clone()]),
+                array: to_bpchar_array.clone(),
             },
             "(c = ANY ((ARRAY['ab '::character varying, 'x'::character varying])::bpchar[]))",
         ),
@@ -1193,9 +1322,9 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     assert_eq!(
         reconcile_quantified(
             "c = ANY (ARRAY['x'::char(2), 'ab '::varchar])",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::Constructor(&[None, to_bpchar]),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Constructor(vec![None, to_bpchar.clone()]),
                 array: None,
             },
             "(c = ANY (ARRAY['x'::character(2), ('ab '::character varying)::bpchar]))",
@@ -1204,18 +1333,18 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     );
     reconcile_quantified(
         "c = ANY (ARRAY['ab '::text])",
-        QuantifiedCoercions {
-            left: QuantifiedOperand::Value(to_text),
-            elements: QuantifiedElements::Constructor(&[None]),
+        QuantifiedCoercions::Scalar {
+            comparison: comparison(to_text.clone(), None),
+            elements: QuantifiedElements::Constructor(vec![None]),
             array: None,
         },
         "((c)::text = ANY (ARRAY['ab '::text]))",
     );
     reconcile_quantified(
         "s = ANY (ARRAY['ab ', 'x'])",
-        QuantifiedCoercions {
-            left: QuantifiedOperand::Value(None),
-            elements: QuantifiedElements::Constructor(&[to_text, to_text]),
+        QuantifiedCoercions::Scalar {
+            comparison: comparison(None, None),
+            elements: QuantifiedElements::Constructor(vec![to_text.clone(), to_text.clone()]),
             array: None,
         },
         "(s = ANY (ARRAY['ab '::text, 'x'::text]))",
@@ -1223,9 +1352,9 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     assert_eq!(
         reconcile_quantified(
             "v = ANY (ARRAY['a', 'b'])",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(to_text),
-                elements: QuantifiedElements::Constructor(&[to_text, to_text]),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(to_text.clone(), None),
+                elements: QuantifiedElements::Constructor(vec![to_text.clone(), to_text.clone()]),
                 array: None,
             },
             "((v)::text = ANY (ARRAY['a'::text, 'b'::text]))",
@@ -1235,10 +1364,10 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     assert_eq!(
         reconcile_quantified(
             "s <> ALL (ARRAY['a'::varchar, 'b'])",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::Constructor(&[None, to_varchar]),
-                array: to_text_array,
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Constructor(vec![None, to_varchar.clone()]),
+                array: to_text_array.clone(),
             },
             "(s <> ALL ((ARRAY['a'::character varying, 'b'::character varying])::text[]))",
         ),
@@ -1247,9 +1376,9 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     assert_eq!(
         reconcile_quantified(
             "s = ANY (ARRAY['a', 'b']::text[])",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::PushedCast(&[to_text, to_text]),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::PushedCast(vec![to_text.clone(), to_text.clone()]),
                 array: None,
             },
             "(s = ANY (ARRAY['a'::text, 'b'::text]))",
@@ -1258,20 +1387,20 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     );
     reconcile_quantified(
         "c = ANY (CAST((ARRAY['a', 'b']) AS varchar[]))",
-        QuantifiedCoercions {
-            left: QuantifiedOperand::Value(None),
-            elements: QuantifiedElements::PushedCast(&[to_varchar, to_varchar]),
-            array: to_bpchar_array,
+        QuantifiedCoercions::Scalar {
+            comparison: comparison(None, None),
+            elements: QuantifiedElements::PushedCast(vec![to_varchar.clone(), to_varchar.clone()]),
+            array: to_bpchar_array.clone(),
         },
         "(c = ANY ((ARRAY['a'::character varying, 'b'::character varying])::bpchar[]))",
     );
     assert_eq!(
         reconcile_quantified(
             "s = ANY ('{a,b}')",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
                 elements: QuantifiedElements::Whole,
-                array: to_text_array,
+                array: to_text_array.clone(),
             },
             "(s = ANY ('{a,b}'::text[]))",
         ),
@@ -1279,9 +1408,9 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     );
     reconcile_quantified(
         "s = SOME (ARRAY['a'])",
-        QuantifiedCoercions {
-            left: QuantifiedOperand::Value(None),
-            elements: QuantifiedElements::Constructor(&[to_text]),
+        QuantifiedCoercions::Scalar {
+            comparison: comparison(None, None),
+            elements: QuantifiedElements::Constructor(vec![to_text.clone()]),
             array: None,
         },
         "(s = ANY (ARRAY['a'::text]))",
@@ -1302,13 +1431,12 @@ fn tested_occurrence(expr: &Expr) -> &Expr {
 #[test]
 fn proved_subquery_memberships_match_postgresql_deparse() {
     let text = data_type("TEXT");
-    let to_text = Some(Conversion::Cast(&text));
-    let subject = parse("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
-    let to_subject = Some(Conversion::Constant(&subject));
+    let to_text = Some(cast(&text));
+    let to_subject = Some(literal(BuiltinType::Uuid));
     for (declared, left, deparsed, canonical) in [
         (
             "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' IN (SELECT s FROM u)",
-            to_subject,
+            Some(literal(BuiltinType::Uuid)),
             "('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid IN ( SELECT s FROM u))",
             "CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) IN (SELECT s FROM u)",
         ),
@@ -1320,7 +1448,7 @@ fn proved_subquery_memberships_match_postgresql_deparse() {
         ),
         (
             "c NOT IN (SELECT t FROM u)",
-            to_text,
+            Some(cast(&text)),
             "(NOT ((c)::text IN ( SELECT t FROM u)))",
             "NOT (CAST(c AS TEXT) IN (SELECT t FROM u))",
         ),
@@ -1338,67 +1466,66 @@ fn proved_subquery_memberships_match_postgresql_deparse() {
         ),
     ] {
         let declared = parse(declared);
-        let context = Evidence {
+        let mut context = Evidence {
             quantified: vec![(
                 tested_occurrence(&declared),
-                QuantifiedCoercions {
-                    left: QuantifiedOperand::Value(left),
+                QuantifiedCoercions::Scalar {
+                    comparison: comparison(left, None),
                     elements: QuantifiedElements::Whole,
                     array: None,
                 },
             )],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
     }
 }
 
-/// Returns the proof of a comparison with a subquery that converts only `left`.
-fn subquery_proof(left: QuantifiedOperand<'_>) -> QuantifiedCoercions<'_> {
-    QuantifiedCoercions {
-        left,
-        elements: QuantifiedElements::Whole,
-        array: None,
-    }
+fn row_subquery_proof<'a>(fields: &[Option<Coercion<'a>>]) -> QuantifiedCoercions<'a> {
+    QuantifiedCoercions::Row(
+        fields
+            .iter()
+            .map(|field| Some(comparison(field.clone(), None)))
+            .collect(),
+    )
 }
 
 #[test]
 fn proved_row_subquery_comparisons_match_postgresql_deparse() {
     let text = data_type("TEXT");
-    let to_text = Some(Conversion::Cast(&text));
-    let (uuid, bigint) = (
-        parse("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid"),
-        parse("'7'::bigint"),
-    );
+    let to_text = Some(cast(&text));
     let constants = [
-        Some(Conversion::Constant(&uuid)),
-        Some(Conversion::Constant(&bigint)),
+        Some(literal(BuiltinType::Uuid)),
+        Some(literal(BuiltinType::Bigint)),
     ];
     for (declared, fields, deparsed, canonical) in [
         (
             "(org, kind) IN (SELECT org, kind FROM caps)",
-            &[None, to_text][..],
+            &[None, to_text.clone()][..],
             "((org, (kind)::text) IN ( SELECT org, kind FROM caps))",
             "(org, CAST(kind AS TEXT)) IN (SELECT org, kind FROM caps)",
         ),
         (
             "(kind, n) <> ALL (SELECT s, i FROM t)",
-            &[to_text, None],
+            &[to_text.clone(), None],
             "(((kind)::text, n) <> ALL ( SELECT s, i FROM t))",
             "(CAST(kind AS TEXT), n) != ALL(SELECT s, i FROM t)",
         ),
         (
             "(kind, n) NOT IN (SELECT s, i FROM t)",
-            &[to_text, None],
+            &[to_text.clone(), None],
             "(NOT (((kind)::text, n) IN ( SELECT s, i FROM t)))",
             "NOT ((CAST(kind AS TEXT), n) IN (SELECT s, i FROM t))",
         ),
         (
             "(kind, n) < ANY (SELECT s, i FROM t)",
-            &[to_text, None],
+            &[to_text.clone(), None],
             "(((kind)::text, n) < ANY ( SELECT s, i FROM t))",
             "(CAST(kind AS TEXT), n) < ANY(SELECT s, i FROM t)",
         ),
@@ -1410,13 +1537,13 @@ fn proved_row_subquery_comparisons_match_postgresql_deparse() {
         ),
         (
             "ROW(kind, n) IN (SELECT s, i FROM t)",
-            &[to_text, None],
+            &[to_text.clone(), None],
             "(((kind)::text, n) IN ( SELECT s, i FROM t))",
             "(CAST(kind AS TEXT), n) IN (SELECT s, i FROM t)",
         ),
         (
             "ROW(kind) IN (SELECT s FROM t)",
-            &[to_text],
+            core::slice::from_ref(&to_text),
             "((kind)::text IN ( SELECT s FROM t))",
             "CAST(kind AS TEXT) IN (SELECT s FROM t)",
         ),
@@ -1428,29 +1555,29 @@ fn proved_row_subquery_comparisons_match_postgresql_deparse() {
         ),
         (
             "(kind COLLATE \"C\", n) IN (SELECT s, i FROM t)",
-            &[to_text, None],
+            &[to_text.clone(), None],
             "((((kind)::text COLLATE \"C\"), n) IN ( SELECT s, i FROM t))",
             "(CAST(kind AS TEXT) COLLATE \"C\", n) IN (SELECT s, i FROM t)",
         ),
         (
             "i > 0 AND ((kind, n)) IN (SELECT s, i FROM t)",
-            &[to_text, None],
+            &[Some(cast(&text)), None],
             "((i > 0) AND (((kind)::text, n) IN ( SELECT s, i FROM t)))",
             "((i > 0) AND ((CAST(kind AS TEXT), n) IN (SELECT s, i FROM t)))",
         ),
     ] {
         let declared = parse(declared);
-        let context = Evidence {
-            quantified: vec![(
-                tested_occurrence(&declared),
-                subquery_proof(QuantifiedOperand::Row(fields)),
-            )],
+        let mut context = Evidence {
+            quantified: vec![(tested_occurrence(&declared), row_subquery_proof(fields))],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
     }
 }
 
@@ -1460,7 +1587,7 @@ fn proved_row_subquery_comparisons_match_postgresql_deparse() {
 fn a_row_converted_field_by_field_is_never_asked_as_a_call() {
     let declared = parse("ROW(kind, n) IN (SELECT 'a', 1 FROM u)");
     let text = data_type("TEXT");
-    let fields = [Some(Conversion::Cast(&text)), None];
+    let fields = [Some(cast(&text)), None];
     let Expr::In { expr: row, .. } = &declared else {
         panic!("expected a subquery membership")
     };
@@ -1477,17 +1604,17 @@ fn a_row_converted_field_by_field_is_never_asked_as_a_call() {
     else {
         panic!("expected two unnamed fields")
     };
-    let context = Evidence {
+    let mut context = Evidence {
         columns: vec![
             (kind, reference(&["p", "kind"])),
             (n, reference(&["p", "n"])),
         ],
-        quantified: vec![(&declared, subquery_proof(QuantifiedOperand::Row(&fields)))],
+        quantified: vec![(&declared, row_subquery_proof(&fields))],
         strict: true,
         ..Evidence::empty(&declared)
     };
     assert_eq!(
-        normalize(&context).unwrap(),
+        normalize(&mut context).unwrap(),
         "(CAST(p.kind AS TEXT), p.n) IN (SELECT 'a', 1 FROM u)"
     );
 }
@@ -1495,10 +1622,10 @@ fn a_row_converted_field_by_field_is_never_asked_as_a_call() {
 #[test]
 fn a_proved_quantified_comparison_nested_in_a_check_keeps_the_deparsed_grouping() {
     let text = data_type("TEXT");
-    let elements = [Some(Conversion::Cast(&text))];
-    let coercions = QuantifiedCoercions {
-        left: QuantifiedOperand::Value(None),
-        elements: QuantifiedElements::Constructor(&elements),
+    let elements = [Some(cast(&text))];
+    let coercions = QuantifiedCoercions::Scalar {
+        comparison: comparison(None, None),
+        elements: QuantifiedElements::Constructor(elements.to_vec()),
         array: None,
     };
     for (declared, deparsed, canonical) in [
@@ -1523,36 +1650,35 @@ fn a_proved_quantified_comparison_nested_in_a_check_keeps_the_deparsed_grouping(
             Expr::Nested(inner) => inner.as_ref(),
             quantified => quantified,
         };
-        let context = Evidence {
-            quantified: vec![(quantified, coercions)],
+        let mut context = Evidence {
+            quantified: vec![(quantified, coercions.clone())],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
     }
 }
 
-/// A strict context lists no identity or constructor cast answer, so this renders only when a cast
-/// PostgreSQL pushes into an `ARRAY[...]` constructor is asked of neither `identity_cast` nor
-/// `constructor_cast`.
 #[test]
 fn a_pushed_cast_is_never_asked_as_an_identity() {
     let declared = parse("s = ANY (ARRAY['a', 'b']::text[])");
     let text = data_type("TEXT");
-    let to_text = Some(Conversion::Cast(&text));
-    let elements = [to_text, to_text];
+    let elements = vec![Some(cast(&text)), Some(cast(&text))];
     let Expr::AnyOp { left, .. } = &declared else {
         panic!("expected a quantified comparison")
     };
-    let context = Evidence {
+    let mut context = Evidence {
         columns: vec![(left, reference(&["s"]))],
         quantified: vec![(
             &declared,
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::PushedCast(&elements),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::PushedCast(elements),
                 array: None,
             },
         )],
@@ -1560,7 +1686,7 @@ fn a_pushed_cast_is_never_asked_as_an_identity() {
         ..Evidence::empty(&declared)
     };
     assert_eq!(
-        normalize(&context).unwrap(),
+        normalize(&mut context).unwrap(),
         "s = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])"
     );
 }
@@ -1569,191 +1695,176 @@ fn a_pushed_cast_is_never_asked_as_an_identity() {
 fn inconsistent_quantified_proofs_are_refused() {
     let text = data_type("TEXT");
     let text_array = data_type("TEXT[]");
-    let constant = parse("'{a}'");
-    let to_text = Some(Conversion::Cast(&text));
-    let to_text_array = Some(Conversion::Cast(&text_array));
+    let to_text = Some(cast(&text));
+    let to_text_array = Some(cast(&text_array));
     for (sql, coercions) in [
         (
             "s = ANY ('{a,b}')",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::Constructor(&[to_text, to_text]),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Constructor(vec![to_text.clone(), to_text.clone()]),
                 array: None,
             },
         ),
         (
             "s = ANY (ARRAY['a', 'b'])",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::Constructor(&[to_text]),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Constructor(vec![to_text.clone()]),
                 array: None,
             },
         ),
         (
             "s = ANY (ARRAY['a'])",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::PushedCast(&[to_text]),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::PushedCast(vec![to_text.clone()]),
                 array: None,
             },
         ),
         (
             "s = ANY ('{a}'::text[])",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::PushedCast(&[to_text]),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::PushedCast(vec![to_text.clone()]),
                 array: None,
             },
         ),
         (
             "s = ANY (SELECT t FROM u)",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
                 elements: QuantifiedElements::Whole,
-                array: to_text_array,
-            },
-        ),
-        (
-            "s = ANY (ARRAY['a'])",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::Constructor(&[None]),
-                array: Some(Conversion::Constant(&constant)),
+                array: to_text_array.clone(),
             },
         ),
         (
             "s IN (SELECT t FROM u)",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
                 elements: QuantifiedElements::Whole,
                 array: to_text_array,
             },
         ),
         (
             "s NOT IN (SELECT t FROM u)",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::Constructor(&[to_text]),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Constructor(vec![to_text.clone()]),
                 array: None,
             },
         ),
         (
             "s IN (SELECT t FROM u)",
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::PushedCast(&[to_text]),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::PushedCast(vec![Some(cast(&text))]),
                 array: None,
             },
         ),
         (
             "(s, i) IN (SELECT t, i FROM u)",
-            subquery_proof(QuantifiedOperand::Row(&[to_text])),
+            row_subquery_proof(core::slice::from_ref(&to_text)),
         ),
         (
             "s IN (SELECT t FROM u)",
-            subquery_proof(QuantifiedOperand::Row(&[to_text])),
+            row_subquery_proof(core::slice::from_ref(&to_text)),
         ),
         (
             "(s, i) = ANY (x)",
-            subquery_proof(QuantifiedOperand::Row(&[to_text, None])),
+            row_subquery_proof(&[to_text.clone(), None]),
         ),
         (
             "(s, i) NOT IN (SELECT t, i FROM u)",
-            subquery_proof(QuantifiedOperand::Value(to_text)),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(to_text.clone(), None),
+                elements: QuantifiedElements::Whole,
+                array: None,
+            },
         ),
         (
             "ROW(s) = ANY (SELECT t FROM u)",
-            subquery_proof(QuantifiedOperand::Value(to_text)),
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(to_text.clone(), None),
+                elements: QuantifiedElements::Whole,
+                array: None,
+            },
         ),
         (
             "\"row\"(s, i) IN (SELECT t, i FROM u)",
-            subquery_proof(QuantifiedOperand::Row(&[to_text, None])),
+            row_subquery_proof(&[to_text.clone(), None]),
         ),
         (
             "public.row(s, i) IN (SELECT t, i FROM u)",
-            subquery_proof(QuantifiedOperand::Row(&[to_text, None])),
+            row_subquery_proof(&[to_text.clone(), None]),
         ),
-        (
-            "ROW() IN (SELECT t FROM u)",
-            subquery_proof(QuantifiedOperand::Row(&[])),
-        ),
+        ("ROW() IN (SELECT t FROM u)", row_subquery_proof(&[])),
         (
             "ROW(x => s, i) IN (SELECT t, i FROM u)",
-            subquery_proof(QuantifiedOperand::Row(&[to_text, None])),
-        ),
-        (
-            "(s, i) IN (SELECT t, i FROM u)",
-            subquery_proof(QuantifiedOperand::Row(&[
-                None,
-                Some(Conversion::Constant(&constant)),
-            ])),
+            row_subquery_proof(&[to_text.clone(), None]),
         ),
     ] {
         let root = parse(sql);
-        let context = Evidence {
-            quantified: vec![(&root, coercions)],
+        let mut context = Evidence {
+            quantified: vec![(&root, coercions.clone())],
             ..Evidence::empty(&root)
         };
         assert!(
-            matches!(normalize(&context), Err(CanonicalizeError::Unsupported(_))),
+            matches!(
+                normalize(&mut context),
+                Err(CanonicalizeError::Unsupported(_))
+            ),
             "{sql}"
         );
     }
 }
 
 #[test]
-fn folding_a_column_into_a_constant_is_refused() {
+fn a_column_conversion_cannot_invent_a_constant() {
     let root = parse("i = j");
-    let one = parse("1");
-    let fold = Some(Conversion::Constant(&one));
-    for (left, right) in [(fold, None), (None, fold)] {
-        let context = Evidence {
-            operators: vec![(&root, OperatorCoercions { left, right })],
+    let conversion = Some(literal(BuiltinType::Integer));
+    for (left, right, expected) in [
+        (conversion.clone(), None, "(CAST(i AS INTEGER) = j)"),
+        (None, conversion, "(i = CAST(j AS INTEGER))"),
+    ] {
+        let mut context = Evidence {
+            operators: vec![(&root, comparison(left, right))],
             ..Evidence::empty(&root)
         };
-        assert!(matches!(
-            normalize(&context),
-            Err(CanonicalizeError::Unsupported(_))
-        ));
+        assert_eq!(normalize(&mut context).unwrap(), expected);
     }
+    let root = parse("(s, i) IN (SELECT t, i FROM u)");
+    let mut context = Evidence {
+        quantified: vec![(
+            &root,
+            row_subquery_proof(&[None, Some(literal(BuiltinType::Integer))]),
+        )],
+        ..Evidence::empty(&root)
+    };
+    assert_eq!(
+        normalize(&mut context).unwrap(),
+        "(s, CAST(i AS INTEGER)) IN (SELECT t, i FROM u)"
+    );
 }
 
 #[test]
 fn deeply_parenthesized_folded_literals_do_not_exhaust_the_stack() {
-    fn parenthesized(depth: usize) -> Expr {
-        let mut expr = parse("'1'");
-        for _ in 0..depth {
-            expr = Expr::Nested(Box::new(expr));
-        }
-        expr
+    let mut operand = parse("'7'");
+    for _ in 0..1_000_000 {
+        operand = Expr::Nested(Box::new(operand));
     }
-    let seven = parse("7");
-    let unfoldable = parse("i = j");
-    let deep_constant = parenthesized(1_000_000);
-    let deep_operand = Expr::BinaryOp {
+    let root = Expr::BinaryOp {
         left: Box::new(parse("i")),
         op: BinaryOperator::Eq,
-        right: Box::new(parenthesized(1_000_000)),
+        right: Box::new(operand),
     };
-    let fold = |root, constant| {
-        normalize(&Evidence {
-            operators: vec![(
-                root,
-                OperatorCoercions {
-                    left: None,
-                    right: Some(Conversion::Constant(constant)),
-                },
-            )],
-            ..Evidence::empty(root)
-        })
+    let mut context = Evidence {
+        operators: vec![(&root, comparison(None, Some(literal(BuiltinType::Integer))))],
+        ..Evidence::empty(&root)
     };
-    assert!(matches!(
-        fold(&unfoldable, &deep_constant),
-        Err(CanonicalizeError::Unsupported(_))
-    ));
-    assert_eq!(fold(&deep_operand, &seven), Ok("(i = 7)".to_string()));
+    assert_eq!(normalize(&mut context), Ok("(i = 7)".to_string()));
     // Dropping a million nested boxes recurses once per level.
-    core::mem::forget((deep_constant, deep_operand));
+    core::mem::forget(root);
 }
 
 /// Every nesting shape reaches the depth limit and is refused, on a stack far smaller than the
@@ -1791,7 +1902,9 @@ fn nesting_past_the_depth_limit_is_refused_on_a_small_stack() {
                     let canonicalizer = Canonicalizer::new(&PostgreSqlDialect {});
                     (
                         canonicalizer.normalize_where_clause(Some(&root)),
-                        canonicalizer.normalize_with_context(&Evidence::empty(&root)),
+                        canonicalizer
+                            .normalize_with_context(&root, &mut Evidence::empty(&root), Site::Check)
+                            .map(|canonical| canonical.text().to_owned()),
                     )
                 })
                 .unwrap()
@@ -1847,7 +1960,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
     let Expr::Nested(catalog_weight) = catalog_weight.as_ref() else {
         panic!("expected nested column")
     };
-    let source_context = Evidence {
+    let mut source_context = Evidence {
         root: &source,
         columns: vec![
             (source_weight, reference(&["s", "weight"])),
@@ -1856,27 +1969,25 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
                 reference(&["paper_shares", "weight"]),
             ),
         ],
-        operators: vec![(
-            &source,
-            OperatorCoercions {
-                left: Some(Conversion::Cast(&numeric)),
-                right: None,
-            },
-        )],
+        operators: vec![(&source, comparison(Some(cast(&numeric)), None))],
         memberships: Vec::new(),
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
         calls: vec![(
             projection(source_query),
-            CallCoercions { arguments: &[None] },
+            CallCoercions {
+                parameters: None,
+                function: &DataType::Text,
+                arguments: vec![None],
+            },
         )],
         casts: Vec::new(),
-        constructors: Vec::new(),
-        identities: Vec::new(),
+        evaluations: Vec::new(),
+        explicit_casts: Vec::new(),
         strict: true,
     };
-    let catalog_context = Evidence {
+    let mut catalog_context = Evidence {
         root: &catalog,
         columns: vec![
             (catalog_weight, reference(&["s", "weight"])),
@@ -1885,28 +1996,26 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
                 reference(&["paper_shares", "weight"]),
             ),
         ],
-        operators: vec![(
-            &catalog,
-            OperatorCoercions {
-                left: None,
-                right: None,
-            },
-        )],
+        operators: vec![(&catalog, comparison(None, None))],
         memberships: Vec::new(),
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
         calls: vec![(
             projection(catalog_query),
-            CallCoercions { arguments: &[None] },
+            CallCoercions {
+                parameters: None,
+                function: &DataType::Text,
+                arguments: vec![None],
+            },
         )],
         casts: Vec::new(),
-        constructors: Vec::new(),
-        identities: vec![(catalog_cast, false)],
+        evaluations: Vec::new(),
+        explicit_casts: Vec::new(),
         strict: true,
     };
-    let source = normalize(&source_context).unwrap();
-    let catalog = normalize(&catalog_context).unwrap();
+    let source = normalize(&mut source_context).unwrap();
+    let catalog = normalize(&mut catalog_context).unwrap();
     assert_eq!(
         source,
         "(CAST(s.weight AS NUMERIC) > (SELECT avg(paper_shares.weight) FROM \"public\".paper_shares))"
@@ -1919,8 +2028,8 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
 fn absent_evidence_does_not_erase_explicit_casts() {
     let source = parse("lower(role) = 'admin'");
     let catalog = parse("lower(role) = 'admin'::TEXT");
-    let source = normalize(&Evidence::empty(&source)).unwrap();
-    let catalog = normalize(&Evidence::empty(&catalog)).unwrap();
+    let source = normalize(&mut Evidence::empty(&source)).unwrap();
+    let catalog = normalize(&mut Evidence::empty(&catalog)).unwrap();
     assert_ne!(source, catalog);
     assert_ne!(hash_canonical(&source), hash_canonical(&catalog));
     assert!(catalog.contains("CAST('admin' AS TEXT)"));
@@ -1941,8 +2050,8 @@ fn semantic_rendering_preserves_operation_order_and_boolean_grouping() {
         let left = parse(left);
         let right = parse(right);
         assert_ne!(
-            normalize(&Evidence::empty(&left)).unwrap(),
-            normalize(&Evidence::empty(&right)).unwrap()
+            normalize(&mut Evidence::empty(&left)).unwrap(),
+            normalize(&mut Evidence::empty(&right)).unwrap()
         );
     }
 }
@@ -1951,18 +2060,12 @@ fn semantic_rendering_preserves_operation_order_and_boolean_grouping() {
 fn qualified_type_and_typmod_survive_materialization() {
     let root = parse("weight > 0");
     let target = data_type("\"types\".\"Measure\"(12, 3)");
-    let context = Evidence {
-        operators: vec![(
-            &root,
-            OperatorCoercions {
-                left: Some(Conversion::Cast(&target)),
-                right: None,
-            },
-        )],
+    let mut context = Evidence {
+        operators: vec![(&root, comparison(Some(cast(&target)), None))],
         ..Evidence::empty(&root)
     };
     assert_eq!(
-        normalize(&context).unwrap(),
+        normalize(&mut context).unwrap(),
         "(CAST(weight AS \"types\".\"Measure\"(12, 3)) > 0)"
     );
 }
@@ -1971,18 +2074,12 @@ fn qualified_type_and_typmod_survive_materialization() {
 fn materializing_a_coercion_keeps_an_existing_cast() {
     let root = parse("weight::INT > 0");
     let target = data_type("NUMERIC");
-    let context = Evidence {
-        operators: vec![(
-            &root,
-            OperatorCoercions {
-                left: Some(Conversion::Cast(&target)),
-                right: None,
-            },
-        )],
+    let mut context = Evidence {
+        operators: vec![(&root, comparison(Some(cast(&target)), None))],
         ..Evidence::empty(&root)
     };
     assert_eq!(
-        normalize(&context).unwrap(),
+        normalize(&mut context).unwrap(),
         "(CAST(CAST(weight AS INTEGER) AS NUMERIC) > 0)"
     );
 }
@@ -1992,14 +2089,14 @@ fn a_shadowed_occurrence_cannot_reuse_another_columns_spelling() {
     let root = parse("weight > (SELECT avg(weight) FROM paper_shares)");
     let (outer, query) = operands(&root);
     let inner = argument(projection(query));
-    let context = Evidence {
+    let mut context = Evidence {
         columns: vec![
             (outer, reference(&["outer_scope", "weight"])),
             (inner, reference(&["paper_shares", "weight"])),
         ],
         ..Evidence::empty(&root)
     };
-    let text = normalize(&context).unwrap();
+    let text = normalize(&mut context).unwrap();
     assert_eq!(
         text,
         "(outer_scope.weight > (SELECT avg(paper_shares.weight) FROM paper_shares))"
@@ -2015,7 +2112,7 @@ fn projection_aliases_with_output_name_consumers_are_refused() {
     ] {
         let root = parse(sql);
         assert!(matches!(
-            normalize(&Evidence::empty(&root)),
+            normalize(&mut Evidence::empty(&root)),
             Err(CanonicalizeError::Unsupported(_))
         ));
     }
@@ -2029,7 +2126,7 @@ fn schema_free_rendering_does_not_adopt_semantic_alias_elision() {
         Err(CanonicalizeError::Unsupported(_))
     ));
     assert_eq!(
-        normalize(&Evidence::empty(&root)).unwrap(),
+        normalize(&mut Evidence::empty(&root)).unwrap(),
         "(weight > (SELECT avg(weight) FROM paper_shares))"
     );
 }
@@ -2043,15 +2140,15 @@ fn provider_errors_are_not_silently_treated_as_missing_proofs() {
         ("weight IN (SELECT 1)", "foreign quantified occurrence"),
         ("current_setting('a', true)", "foreign call occurrence"),
         ("'7'::integer", "foreign cast occurrence"),
-        ("weight::text", "foreign identity cast occurrence"),
+        ("weight::text", "foreign column occurrence"),
     ] {
         let root = parse(sql);
-        let context = Evidence {
+        let mut context = Evidence {
             strict: true,
             ..Evidence::empty(&root)
         };
         assert_eq!(
-            normalize(&context),
+            normalize(&mut context),
             Err(CanonicalizeError::Unsupported(error.into()))
         );
     }
@@ -2069,9 +2166,51 @@ fn cast_operand(expr: &Expr) -> &Expr {
 }
 
 #[test]
+fn nullif_arguments_use_the_equality_conversions() {
+    let declared = parse("nullif(current_setting('app.a', true), '') = s");
+    let nullif = operands(&declared).0;
+    let mut context = Evidence {
+        operators: vec![(nullif, comparison(None, Some(literal(BuiltinType::Text))))],
+        calls: vec![(
+            argument(nullif),
+            CallCoercions {
+                parameters: None,
+                function: &DataType::Text,
+                arguments: vec![Some(literal(BuiltinType::Text)), None],
+            },
+        )],
+        ..Evidence::empty(&declared)
+    };
+    let canonical = normalize(&mut context).unwrap();
+    let stored = parse("nullif(current_setting('app.a'::text, true), ''::text) = s");
+    assert_eq!(canonical, normalize(&mut Evidence::empty(&stored)).unwrap());
+    assert_eq!(
+        canonical,
+        "(nullif(current_setting(CAST('app.a' AS TEXT), true), CAST('' AS TEXT)) = s)"
+    );
+
+    let declared = parse("nullif(v, '') = s");
+    let mut context = Evidence {
+        operators: vec![(
+            operands(&declared).0,
+            comparison(
+                Some(cast(&DataType::Text)),
+                Some(literal(BuiltinType::Text)),
+            ),
+        )],
+        ..Evidence::empty(&declared)
+    };
+    let stored = parse("nullif(v::text, ''::text) = s");
+    assert_eq!(
+        normalize(&mut context).unwrap(),
+        normalize(&mut Evidence::empty(&stored)).unwrap()
+    );
+}
+
+#[test]
 fn proved_call_arguments_match_their_deparse() {
     let text = data_type("TEXT");
-    let proof = [Some(Conversion::Cast(&text)), None];
+    let proof = [Some(cast(&text)), None];
     let positional =
         "(owner_uuid = CAST(current_setting(CAST('app.user_id' AS TEXT), true) AS UUID))";
     let named = "(owner_uuid = CAST(current_setting(setting_name => CAST('app.user_id' AS TEXT), missing_ok => true) AS UUID))";
@@ -2093,42 +2232,62 @@ fn proved_call_arguments_match_their_deparse() {
         ),
     ] {
         let declared = parse(declared);
-        let context = Evidence {
+        let mut context = Evidence {
             calls: vec![(
                 cast_operand(operands(&declared).1),
-                CallCoercions { arguments: &proof },
+                CallCoercions {
+                    parameters: None,
+                    function: &DataType::Text,
+                    arguments: proof.to_vec(),
+                },
             )],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
     }
 }
 
 #[test]
 fn a_proved_literal_argument_takes_the_constant_it_becomes() {
     let declared = parse("make_interval(days => '7')");
-    let seven = parse("7");
-    let proof = [Some(Conversion::Constant(&seven))];
-    let context = Evidence {
-        calls: vec![(&declared, CallCoercions { arguments: &proof })],
+    let proof = [Some(literal(BuiltinType::Integer))];
+    let mut context = Evidence {
+        calls: vec![(
+            &declared,
+            CallCoercions {
+                parameters: None,
+                function: &DataType::Text,
+                arguments: proof.to_vec(),
+            },
+        )],
         ..Evidence::empty(&declared)
     };
-    assert_eq!(normalize(&context).unwrap(), "make_interval(days => 7)");
+    assert_eq!(normalize(&mut context).unwrap(), "make_interval(days => 7)");
 }
 
 #[test]
 fn a_call_proof_must_hold_one_conversion_per_written_argument() {
     let root = parse("current_setting('app.user_id', true)");
     for proof in [&[None][..], &[None, None, None]] {
-        let context = Evidence {
-            calls: vec![(&root, CallCoercions { arguments: proof })],
+        let mut context = Evidence {
+            calls: vec![(
+                &root,
+                CallCoercions {
+                    parameters: None,
+                    function: &DataType::Text,
+                    arguments: proof.to_vec(),
+                },
+            )],
             ..Evidence::empty(&root)
         };
         assert!(matches!(
-            normalize(&context),
+            normalize(&mut context),
             Err(CanonicalizeError::Unsupported(_))
         ));
     }
@@ -2138,32 +2297,43 @@ fn a_call_proof_must_hold_one_conversion_per_written_argument() {
 fn a_counted_subquery_matches_its_deparse() {
     let declared = parse("(SELECT count(*) FROM paper_shares) > 0");
     let deparsed = parse("(( SELECT count(*) AS count FROM paper_shares) > 0)");
-    let context = Evidence {
+    let mut context = Evidence {
         calls: vec![(
             projection(operands(&declared).0),
-            CallCoercions { arguments: &[None] },
+            CallCoercions {
+                function: &DataType::Text,
+                parameters: None,
+                arguments: vec![None],
+            },
         )],
         ..Evidence::empty(&declared)
     };
-    let declared = normalize(&context).unwrap();
+    let declared = normalize(&mut context).unwrap();
     assert_eq!(declared, "((SELECT count(*) FROM paper_shares) > 0)");
-    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    assert_eq!(
+        declared,
+        normalize(&mut Evidence::empty(&deparsed)).unwrap()
+    );
 }
 
 #[test]
 fn a_star_argument_takes_no_conversion() {
     let root = parse("(SELECT count(*) FROM paper_shares) > 0");
     let text = data_type("TEXT");
-    let proof = [Some(Conversion::Cast(&text))];
-    let context = Evidence {
+    let proof = vec![Some(cast(&text))];
+    let mut context = Evidence {
         calls: vec![(
             projection(operands(&root).0),
-            CallCoercions { arguments: &proof },
+            CallCoercions {
+                function: &DataType::Text,
+                parameters: None,
+                arguments: proof,
+            },
         )],
         ..Evidence::empty(&root)
     };
     assert!(matches!(
-        normalize(&context),
+        normalize(&mut context),
         Err(CanonicalizeError::Unsupported(_))
     ));
 }
@@ -2171,12 +2341,12 @@ fn a_star_argument_takes_no_conversion() {
 #[test]
 fn empty_proved_column_references_are_refused() {
     let root = parse("weight");
-    let context = Evidence {
+    let mut context = Evidence {
         columns: vec![(&root, Vec::new())],
         ..Evidence::empty(&root)
     };
     assert!(matches!(
-        normalize(&context),
+        normalize(&mut context),
         Err(CanonicalizeError::Unsupported(_))
     ));
 }
@@ -2195,7 +2365,9 @@ fn unquotable_column_and_field_roots_are_refused() {
         },
     ] {
         assert!(matches!(
-            canonicalizer.normalize_with_context(&Evidence::empty(&root)),
+            canonicalizer
+                .normalize_with_context(&root, &mut Evidence::empty(&root), Site::Check)
+                .map(|canonical| canonical.text().to_owned()),
             Err(CanonicalizeError::Unsupported(_))
         ));
     }
@@ -2227,14 +2399,17 @@ fn written_casts_of_literals_take_the_constants_postgresql_stores() {
     ] {
         let declared = parse(declared);
         let constant = parse(constant);
-        let context = Evidence {
+        let mut context = Evidence {
             casts: vec![(cast_operand(operands(&declared).1), Some(&constant))],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
     }
     for (declared, constant, canonical) in [
         ("n = '007'::integer", "7", "(n = 7)"),
@@ -2242,11 +2417,11 @@ fn written_casts_of_literals_take_the_constants_postgresql_stores() {
     ] {
         let declared = parse(declared);
         let constant = parse(constant);
-        let context = Evidence {
+        let mut context = Evidence {
             casts: vec![(operands(&declared).1, Some(&constant))],
             ..Evidence::empty(&declared)
         };
-        assert_eq!(normalize(&context).unwrap(), canonical);
+        assert_eq!(normalize(&mut context).unwrap(), canonical);
     }
 }
 
@@ -2255,26 +2430,26 @@ fn proved_constants_are_spelled_without_consulting_the_context() {
     let constant = parse("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
     let canonical = "CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)";
     let written = parse("'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid");
-    let context = Evidence {
+    let mut context = Evidence {
         casts: vec![(&written, Some(&constant))],
         strict: true,
         ..Evidence::empty(&written)
     };
-    assert_eq!(normalize(&context).unwrap(), canonical);
+    assert_eq!(normalize(&mut context).unwrap(), canonical);
     let compared = parse("u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'");
-    let context = Evidence {
+    let mut context = Evidence {
         columns: vec![(operands(&compared).0, reference(&["u"]))],
         operators: vec![(
             &compared,
-            OperatorCoercions {
-                left: None,
-                right: Some(Conversion::Constant(&constant)),
-            },
+            comparison(None, Some(literal(BuiltinType::Uuid))),
         )],
         strict: true,
         ..Evidence::empty(&compared)
     };
-    assert_eq!(normalize(&context).unwrap(), format!("(u = {canonical})"));
+    assert_eq!(
+        normalize(&mut context).unwrap(),
+        format!("(u = {canonical})")
+    );
 }
 
 #[test]
@@ -2289,30 +2464,26 @@ fn a_written_cast_folds_only_into_a_literal_or_a_chain_of_casts_over_one() {
         "CAST(-(7::integer) AS NUMERIC)",
     ] {
         let constant = parse(constant);
-        let context = Evidence {
+        let mut context = Evidence {
             casts: vec![(&written, Some(&constant))],
             ..Evidence::empty(&written)
         };
         assert!(matches!(
-            normalize(&context),
+            normalize(&mut context),
             Err(CanonicalizeError::Unsupported(_))
         ));
     }
 }
 
-/// A strict context fails every occurrence it is asked about and lists no answer for, so this
-/// renders only when the renderer asks `literal_cast` about neither `TRY_CAST` nor the cast over
-/// it, and asks `identity_cast` only about the cast over it.
 #[test]
 fn only_written_casts_of_literals_are_asked_for_a_constant() {
     let try_cast = parse("TRY_CAST('7' AS INTEGER)::text");
-    let context = Evidence {
-        identities: vec![(&try_cast, false)],
+    let mut context = Evidence {
         strict: true,
         ..Evidence::empty(&try_cast)
     };
     assert_eq!(
-        normalize(&context).unwrap(),
+        normalize(&mut context).unwrap(),
         "CAST(TRY_CAST('7' AS INTEGER) AS TEXT)"
     );
 }
@@ -2322,24 +2493,20 @@ fn a_cast_over_a_folded_constant_is_asked_as_a_whole_then_by_its_operand() {
     let declared = parse("n = '7'::integer::bigint");
     let outer = operands(&declared).1;
     let seven = parse("7");
-    let context = Evidence {
+    let mut context = Evidence {
         casts: vec![(outer, None), (cast_operand(outer), Some(&seven))],
-        identities: vec![(outer, false)],
         strict: true,
         columns: vec![(operands(&declared).0, reference(&["n"]))],
-        operators: vec![(
-            &declared,
-            OperatorCoercions {
-                left: None,
-                right: None,
-            },
-        )],
+        operators: vec![(&declared, comparison(None, None))],
         ..Evidence::empty(&declared)
     };
-    let declared = normalize(&context).unwrap();
+    let declared = normalize(&mut context).unwrap();
     assert_eq!(declared, "(n = CAST(7 AS BIGINT))");
     let deparsed = parse("(n = (7)::bigint)");
-    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    assert_eq!(
+        declared,
+        normalize(&mut Evidence::empty(&deparsed)).unwrap()
+    );
 }
 
 #[test]
@@ -2360,242 +2527,403 @@ fn written_intervals_take_the_constants_postgresql_stores() {
     ] {
         let declared = parse(declared);
         let constant = parse(constant);
-        let context = Evidence {
+        let mut context = Evidence {
             casts: vec![(operands(&declared).1, Some(&constant))],
             ..Evidence::empty(&declared)
         };
-        let declared = normalize(&context).unwrap();
+        let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
         let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
+    }
+}
+
+fn array_conversion<'a>(target: &'a DataType, element: Coercion<'a>) -> Coercion<'a> {
+    Coercion {
+        target: Type::Catalog(target),
+        steps: vec![CoercionStep::Array { element }],
     }
 }
 
 #[test]
-fn a_proved_identity_cast_matches_the_deparse_that_drops_it() {
-    let declared = parse("id IN (SELECT team_id::uuid FROM members)");
+fn varchar_membership_spells_the_array_element_conversion() {
+    let text = data_type("TEXT");
+    let text_array = data_type("TEXT[]");
+    let canonical = reconcile_membership(
+        "v IN ('a', 'b')",
+        MembershipCoercions {
+            array: Some(ArrayCoercions {
+                comparison: comparison(Some(cast(&text)), None),
+                array: Some(array_conversion(&text_array, cast(&text))),
+            }),
+            elements: vec![
+                in_array(Some(literal(BuiltinType::Varchar(None)))),
+                in_array(Some(literal(BuiltinType::Varchar(None)))),
+            ],
+        },
+        "((v)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))",
+    );
+    assert_eq!(
+        canonical,
+        "CAST(v AS TEXT) = ANY(CAST(ARRAY[CAST('a' AS CHARACTER VARYING), CAST('b' AS CHARACTER VARYING)] AS TEXT[]))"
+    );
+}
+
+#[test]
+fn quantified_bpchar_spells_the_array_element_conversion() {
+    let bpchar = data_type("bpchar");
+    let bpchar_array = data_type("bpchar[]");
+    let canonical = reconcile_quantified(
+        "c = ANY (ARRAY['ab '::varchar, 'x'])",
+        QuantifiedCoercions::Scalar {
+            comparison: comparison(None, None),
+            elements: QuantifiedElements::Constructor(vec![
+                None,
+                Some(literal(BuiltinType::Varchar(None))),
+            ]),
+            array: Some(array_conversion(&bpchar_array, cast(&bpchar))),
+        },
+        "(c = ANY ((ARRAY['ab '::character varying, 'x'::character varying])::bpchar[]))",
+    );
+    assert_eq!(
+        canonical,
+        "c = ANY(CAST(ARRAY[CAST('ab ' AS CHARACTER VARYING), CAST('x' AS CHARACTER VARYING)] AS bpchar[]))"
+    );
+}
+
+#[test]
+fn scalar_conversion_steps_with_proved_cast_spellings_render() {
+    let text = data_type("TEXT");
+    let array = data_type("TEXT[]");
+    for (reason, source, target, steps, expected) in [
+        (
+            "empty plans insert nothing",
+            "subject = operand",
+            &text,
+            vec![],
+            "(subject = operand)",
+        ),
+        (
+            "literal input selects the target input function",
+            "subject = 'a'",
+            &text,
+            vec![CoercionStep::LiteralInput {
+                type_name: Type::Catalog(&text),
+            }],
+            "(subject = CAST('a' AS TEXT))",
+        ),
+        (
+            "domain base conversion drops only the domain wrapper",
+            "subject = operand",
+            &text,
+            vec![CoercionStep::DomainToBase {
+                base: Type::Catalog(&text),
+            }],
+            "(subject = CAST(operand AS TEXT))",
+        ),
+        (
+            "binary relabeling preserves the value",
+            "subject = operand",
+            &text,
+            vec![CoercionStep::Relabel(&text)],
+            "(subject = CAST(operand AS TEXT))",
+        ),
+        (
+            "builtin cast metadata proves the conversion",
+            "subject = operand",
+            &text,
+            vec![CoercionStep::Function(&text)],
+            "(subject = CAST(operand AS TEXT))",
+        ),
+        (
+            "a domain base may precede a relabel",
+            "subject = operand",
+            &text,
+            vec![
+                CoercionStep::DomainToBase {
+                    base: Type::Catalog(&text),
+                },
+                CoercionStep::Relabel(&text),
+            ],
+            "(subject = CAST(operand AS TEXT))",
+        ),
+        (
+            "array element relabeling uses a whole-array cast",
+            "subject = operand",
+            &array,
+            vec![CoercionStep::Array {
+                element: cast(&text),
+            }],
+            "(subject = CAST(operand AS TEXT[]))",
+        ),
+        (
+            "nested array plans require no additional type spelling",
+            "subject = operand",
+            &array,
+            vec![CoercionStep::Array {
+                element: array_conversion(&array, cast(&text)),
+            }],
+            "(subject = CAST(operand AS TEXT[]))",
+        ),
+    ] {
+        let expression = parse(source);
+        let mut evidence = Evidence {
+            operators: vec![(
+                &expression,
+                comparison(
+                    None,
+                    Some(Coercion {
+                        target: Type::Catalog(target),
+                        steps,
+                    }),
+                ),
+            )],
+            ..Evidence::empty(&expression)
+        };
+        assert_eq!(normalize(&mut evidence).unwrap(), expected, "{reason}");
+    }
+}
+
+#[test]
+fn conversion_steps_without_equivalent_explicit_cast_proof_are_not_spelled() {
+    let text = data_type("TEXT");
+    let array = data_type("TEXT[]");
+    for (reason, steps) in [
+        (
+            "input-output conversion does not prove explicit cast selection",
+            vec![CoercionStep::InOut(&text)],
+        ),
+        (
+            "automatic input-output conversion does not prove explicit cast selection",
+            vec![CoercionStep::AutomaticInOut {
+                target: Type::Catalog(&text),
+            }],
+        ),
+        (
+            "record conversion lacks the individual field plans",
+            vec![CoercionStep::RecordToComposite],
+        ),
+        (
+            "anonymous record projection lacks a proved explicit spelling",
+            vec![CoercionStep::CompositeToRecord],
+        ),
+        (
+            "inherited projection lacks a proved explicit spelling",
+            vec![CoercionStep::Inherited],
+        ),
+        (
+            "length coercion may distinguish implicit and explicit conversion",
+            vec![CoercionStep::LengthCoercion {
+                cast: &text,
+                typmod: 7,
+            }],
+        ),
+        (
+            "domain checks do not prove the explicit base conversion",
+            vec![CoercionStep::DomainCheck { domain: &text }],
+        ),
+        (
+            "multiple conversions do not prove one direct cast",
+            vec![CoercionStep::Relabel(&text), CoercionStep::Relabel(&text)],
+        ),
+        (
+            "a second domain unwrap is not a direct base cast",
+            vec![
+                CoercionStep::DomainToBase {
+                    base: Type::Catalog(&text),
+                },
+                CoercionStep::DomainToBase {
+                    base: Type::Catalog(&text),
+                },
+            ],
+        ),
+    ] {
+        for within_array in [false, true] {
+            let expression = parse("subject = operand");
+            let conversion = Coercion {
+                target: Type::Catalog(&text),
+                steps: steps.clone(),
+            };
+            let conversion = if within_array {
+                array_conversion(&array, conversion)
+            } else {
+                conversion
+            };
+            let mut evidence = Evidence {
+                operators: vec![(&expression, comparison(None, Some(conversion)))],
+                ..Evidence::empty(&expression)
+            };
+            assert_eq!(
+                normalize(&mut evidence).unwrap(),
+                "(subject = operand)",
+                "{reason}, within array {within_array}"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_uuid_input_leaves_the_operation_unchanged() {
+    let expression = parse("g = 'A0EE'");
+    let mut evidence = Evidence {
+        operators: vec![(
+            &expression,
+            comparison(None, Some(literal(BuiltinType::Uuid))),
+        )],
+        ..Evidence::empty(&expression)
+    };
+    assert_eq!(normalize(&mut evidence).unwrap(), "(g = 'A0EE')");
+}
+
+#[test]
+fn nested_subquery_omits_a_proved_identity_cast() {
+    let source = parse("outer_id IN (SELECT team_id::uuid FROM memberships)");
+    let expected = parse("outer_id IN (SELECT team_id FROM memberships)");
     let Expr::In {
-        expr: id,
         target: InTarget::Subquery(query),
         ..
-    } = &declared
+    } = &source
     else {
-        panic!("expected IN subquery")
+        panic!("expected membership subquery");
     };
-    let cast = query_projection(query);
-    let context = Evidence {
-        columns: vec![
-            (id, reference(&["id"])),
-            (cast_operand(cast), reference(&["members", "team_id"])),
-        ],
-        quantified: vec![(
-            &declared,
-            QuantifiedCoercions {
-                left: QuantifiedOperand::Value(None),
-                elements: QuantifiedElements::Whole,
-                array: None,
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!("expected select");
+    };
+    let SelectItem::UnnamedExpr(cast) = &select.projection[0] else {
+        panic!("expected projection");
+    };
+    let Expr::Cast { expr: operand, .. } = cast else {
+        panic!("expected cast");
+    };
+    let target = Type::Builtin(BuiltinType::Uuid);
+    let mut evidence = Evidence {
+        evaluations: vec![(operand, evaluate::Evaluation::unknown(target.clone()))],
+        explicit_casts: vec![(
+            cast,
+            Coercion {
+                target,
+                steps: Vec::new(),
             },
         )],
-        identities: vec![(cast, true)],
-        strict: true,
-        ..Evidence::empty(&declared)
+        ..Evidence::empty(&source)
     };
-    let declared = normalize(&context).unwrap();
-    assert_eq!(declared, "id IN (SELECT members.team_id FROM members)");
-    let deparsed = parse("(id IN ( SELECT members.team_id FROM members))");
-    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
-}
-
-#[test]
-fn each_cast_of_a_chain_is_asked_on_its_own() {
-    for (declared, outer_identity, inner_identity, canonical) in [
-        ("j::text::uuid", false, true, "CAST(j AS UUID)"),
-        ("j::uuid::uuid", true, false, "CAST(j AS UUID)"),
-        (
-            "j::text::uuid",
-            false,
-            false,
-            "CAST(CAST(j AS TEXT) AS UUID)",
-        ),
-    ] {
-        let declared = parse(declared);
-        let inner = cast_operand(&declared);
-        let context = Evidence {
-            columns: vec![(cast_operand(inner), reference(&["j"]))],
-            identities: vec![(&declared, outer_identity), (inner, inner_identity)],
-            strict: true,
-            ..Evidence::empty(&declared)
-        };
-        assert_eq!(normalize(&context).unwrap(), canonical);
-    }
-}
-
-#[test]
-fn a_dropped_cast_keeps_its_operand_enclosed() {
-    let declared = parse("(j IS NULL)::boolean = true");
-    let context = Evidence {
-        identities: vec![(operands(&declared).0, true)],
-        ..Evidence::empty(&declared)
-    };
-    assert_eq!(normalize(&context).unwrap(), "((j IS NULL) = true)");
-}
-
-#[test]
-fn a_cast_over_a_constructor_matches_the_deparse_that_pushes_it() {
-    let uuid = data_type("UUID");
-    let to_uuid = Some(Conversion::Cast(&uuid));
-    let setting = parse("'app.user_id'::text");
-    let constant = parse("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
-    for (declared, elements, deparsed, canonical) in [
-        (
-            "owners @> ARRAY[current_setting('app.user_id', true)]::uuid[]",
-            vec![to_uuid],
-            "(owners @> ARRAY[(current_setting('app.user_id'::text, true))::uuid])",
-            "(owners @> ARRAY[CAST(current_setting(CAST('app.user_id' AS TEXT), true) AS UUID)])",
-        ),
-        (
-            "owners @> CAST((ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', id::text]) AS uuid[])",
-            vec![Some(Conversion::Constant(&constant)), to_uuid],
-            "(owners @> ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, ((id)::text)::uuid])",
-            "(owners @> ARRAY[CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID), CAST(CAST(id AS TEXT) AS UUID)])",
-        ),
-    ] {
-        let declared = parse(declared);
-        let cast = operands(&declared).1;
-        let Expr::Cast { expr: operand, .. } = cast else {
-            panic!("expected a cast")
-        };
-        let mut constructor = operand.as_ref();
-        while let Expr::Nested(inner) = constructor {
-            constructor = inner;
-        }
-        let Expr::Array(constructor) = constructor else {
-            panic!("expected an ARRAY constructor")
-        };
-        let arguments = [Some(Conversion::Constant(&setting)), None];
-        let context = Evidence {
-            constructors: vec![(cast, Some(elements.as_slice()))],
-            calls: vec![(
-                &constructor.elem[0],
-                CallCoercions {
-                    arguments: &arguments,
-                },
-            )],
-            ..Evidence::empty(&declared)
-        };
-        let declared = normalize(&context).unwrap();
-        assert_eq!(declared, canonical);
-        let deparsed = parse(deparsed);
-        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
-    }
-}
-
-#[test]
-fn a_conversion_of_a_pushed_cast_array_encloses_the_constructor() {
-    let declared = parse("t = ARRAY['a']::varchar[]");
-    let varchar = data_type("VARCHAR");
-    let text_array = data_type("TEXT[]");
-    let elements = [Some(Conversion::Cast(&varchar))];
-    let context = Evidence {
-        operators: vec![(
-            &declared,
-            OperatorCoercions {
-                left: None,
-                right: Some(Conversion::Cast(&text_array)),
-            },
-        )],
-        constructors: vec![(operands(&declared).1, Some(&elements[..]))],
-        ..Evidence::empty(&declared)
-    };
-    let declared = normalize(&context).unwrap();
     assert_eq!(
-        declared,
-        "(t = CAST(ARRAY[CAST('a' AS CHARACTER VARYING)] AS TEXT[]))"
+        normalize(&mut evidence).unwrap(),
+        normalize(&mut Evidence::empty(&expected)).unwrap()
     );
-    let deparsed = parse("(t = (ARRAY['a'::character varying])::text[])");
-    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
 }
 
 #[test]
-fn a_constructor_cast_outside_a_proved_quantified_comparison_is_pushed() {
-    let declared = parse("s = ANY (ARRAY['a']::text[])");
-    let Expr::AnyOp { right, .. } = &declared else {
-        panic!("expected a quantified comparison")
-    };
+fn written_casts_keep_type_changes_modifiers_and_domain_checks() {
+    let domain = data_type("app.uuid_domain");
     let text = data_type("TEXT");
-    let elements = [Some(Conversion::Cast(&text))];
-    let context = Evidence {
-        constructors: vec![(right, Some(&elements[..]))],
-        ..Evidence::empty(&declared)
-    };
-    let declared = normalize(&context).unwrap();
-    assert_eq!(declared, "s = ANY(ARRAY[CAST('a' AS TEXT)])");
-    let deparsed = parse("(s = ANY (ARRAY['a'::text]))");
-    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
-}
-
-/// A strict context fails every occurrence it is asked about and lists no answer for, so the
-/// pushed cast renders only when it is never asked of `identity_cast`, and the unpushed one only
-/// when it is asked of `identity_cast` after `constructor_cast`.
-#[test]
-fn only_a_constructor_cast_left_unpushed_is_asked_as_an_identity() {
-    let uuid = data_type("UUID");
-    let elements = [Some(Conversion::Cast(&uuid))];
-    for (pushed, identity, canonical) in [
-        (Some(&elements[..]), None, "(o @> ARRAY[CAST(x AS UUID)])"),
-        (None, Some(false), "(o @> CAST(ARRAY[x] AS UUID[]))"),
-        (None, Some(true), "(o @> ARRAY[x])"),
+    for (source, source_type, target, steps) in [
+        (
+            "team_id::text",
+            Type::Builtin(BuiltinType::Uuid),
+            Type::Builtin(BuiltinType::Text),
+            vec![],
+        ),
+        (
+            "label::varchar(3)",
+            Type::Builtin(BuiltinType::Varchar(None)),
+            Type::Builtin(BuiltinType::Varchar(None)),
+            vec![CoercionStep::LengthCoercion {
+                cast: &text,
+                typmod: 7,
+            }],
+        ),
+        (
+            "team_id::app.uuid_domain",
+            Type::Catalog(&domain),
+            Type::Catalog(&domain),
+            vec![CoercionStep::DomainCheck { domain: &domain }],
+        ),
     ] {
-        let declared = parse("o @> ARRAY[x]::uuid[]");
-        let (left, cast) = operands(&declared);
-        let Expr::Cast { expr: operand, .. } = cast else {
-            panic!("expected a cast")
+        let expression = parse(source);
+        let Expr::Cast { expr: operand, .. } = &expression else {
+            panic!("expected cast");
         };
-        let Expr::Array(constructor) = operand.as_ref() else {
-            panic!("expected an ARRAY constructor")
+        let expected = normalize(&mut Evidence::empty(&expression)).unwrap();
+        let mut evidence = Evidence {
+            evaluations: vec![(operand, evaluate::Evaluation::unknown(source_type))],
+            explicit_casts: vec![(&expression, Coercion { target, steps })],
+            ..Evidence::empty(&expression)
         };
-        let context = Evidence {
-            columns: vec![
-                (left, reference(&["o"])),
-                (&constructor.elem[0], reference(&["x"])),
-            ],
-            operators: vec![(
-                &declared,
-                OperatorCoercions {
-                    left: None,
-                    right: None,
-                },
-            )],
-            constructors: vec![(cast, pushed)],
-            identities: identity
-                .map(|identity| (cast, identity))
-                .into_iter()
-                .collect(),
-            strict: true,
-            ..Evidence::empty(&declared)
-        };
-        assert_eq!(normalize(&context).unwrap(), canonical);
+        assert_eq!(normalize(&mut evidence).unwrap(), expected);
     }
 }
 
 #[test]
-fn inconsistent_constructor_cast_proofs_are_refused() {
-    let text = data_type("TEXT");
-    let to_text = Some(Conversion::Cast(&text));
-    let constant = parse("'a'::text");
-    let to_constant = Some(Conversion::Constant(&constant));
-    for (sql, elements) in [
-        ("o @> ARRAY['a', 'b']::text[]", vec![to_text]),
-        ("o @> ARRAY[x]::text[]", vec![to_constant]),
+fn coerced_noncollatable_literals_drop_collation() {
+    for (source, target, expected) in [
+        (
+            "day = '2020-01-01' COLLATE \"C\"",
+            BuiltinType::Date,
+            "(day = CAST('2020-01-01' AS DATE))",
+        ),
+        (
+            "flag = 'true' COLLATE \"C\"",
+            BuiltinType::Boolean,
+            "(flag = CAST('true' AS BOOLEAN))",
+        ),
+        (
+            "amount = '1.5' COLLATE \"C\"",
+            BuiltinType::Numeric(None),
+            "(amount = CAST('1.5' AS NUMERIC))",
+        ),
+        (
+            "label = 'abc' COLLATE \"C\"",
+            BuiltinType::Text,
+            "(label = (CAST('abc' AS TEXT) COLLATE \"C\"))",
+        ),
     ] {
-        let declared = parse(sql);
-        let context = Evidence {
-            constructors: vec![(operands(&declared).1, Some(elements.as_slice()))],
-            ..Evidence::empty(&declared)
+        let expression = parse(source);
+        let mut evidence = Evidence {
+            operators: vec![(&expression, comparison(None, Some(literal(target))))],
+            ..Evidence::empty(&expression)
         };
-        assert!(matches!(
-            normalize(&context),
-            Err(CanonicalizeError::Unsupported(_))
-        ));
+        assert_eq!(normalize(&mut evidence).unwrap(), expected);
     }
+}
+
+#[test]
+fn catalog_target_with_unknown_collatability_keeps_the_operation() {
+    let expression = parse("custom = 'abc' COLLATE \"C\"");
+    let target = data_type("app.custom");
+    let mut evidence = Evidence {
+        operators: vec![(&expression, comparison(None, Some(cast(&target))))],
+        ..Evidence::empty(&expression)
+    };
+    assert_eq!(
+        normalize(&mut evidence).unwrap(),
+        "(custom = ('abc' COLLATE \"C\"))"
+    );
+}
+
+#[test]
+fn pushed_cast_elements_use_explicit_conversion_plans() {
+    let text = Type::Builtin(BuiltinType::Text);
+    let canonical = reconcile_quantified(
+        "s = ANY (ARRAY['a', 1]::text[])",
+        QuantifiedCoercions::Scalar {
+            comparison: comparison(None, None),
+            elements: QuantifiedElements::PushedCast(vec![
+                Some(literal(BuiltinType::Text)),
+                Some(Coercion {
+                    target: text.clone(),
+                    steps: vec![CoercionStep::AutomaticInOut { target: text }],
+                }),
+            ]),
+            array: None,
+        },
+        "(s = ANY (ARRAY['a'::text, (1)::text]))",
+    );
+    assert_eq!(
+        canonical,
+        "s = ANY(ARRAY[CAST('a' AS TEXT), CAST(1 AS TEXT)])"
+    );
 }

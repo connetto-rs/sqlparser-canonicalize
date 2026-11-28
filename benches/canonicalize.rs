@@ -1,10 +1,21 @@
-use std::hint::black_box;
+extern crate alloc;
+
+use alloc::borrow::Cow;
+use core::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use sqlparser::ast::{SetExpr, Statement};
+use sql_values::postgres::BuiltinType;
+use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, Ident, SetExpr, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
-use sqlparser_canonicalize::{Canonicalizer, hash_canonical};
+use sqlparser_canonicalize::{
+    CanonicalizeError, Canonicalizer, SemanticContext, Site, hash_canonical,
+};
+use sqlparser_expr_eval::{
+    ArrayCoercions, Builtin, CallCoercions, CallResolution, Callee, CalleeKind, Coercion,
+    CoercionStep, Context, Evaluation, MembershipCoercions, MembershipElement, NullInput,
+    NullResult, OperatorCoercions, OperatorDescription, Resolved, Type, Volatility,
+};
 
 /// One case per predicate shape, so a regression names the shape that caused it.
 const CORPUS: &[(&str, &str)] = &[
@@ -151,5 +162,194 @@ fn entry_points(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, shapes, sorting, entry_points);
+const SEMANTIC_CORPUS: &[(&str, &str)] = &[
+    ("operator_conversion", "SELECT * FROM t WHERE s = 'a'"),
+    ("in_list", "SELECT * FROM t WHERE s IN ('a', 'b')"),
+    ("function_call", "SELECT * FROM t WHERE length('abc') = 3"),
+];
+
+struct SemanticFixture<'expression> {
+    root: &'expression Expr,
+}
+
+fn text_input() -> Coercion<(), ()> {
+    Coercion {
+        target: Type::Builtin(BuiltinType::Text),
+        steps: vec![CoercionStep::LiteralInput {
+            type_name: Type::Builtin(BuiltinType::Text),
+        }],
+    }
+}
+
+fn length_callee() -> Callee<()> {
+    Callee::new(
+        Some(Builtin::Length),
+        NullInput::Strict,
+        NullResult::OnlyOnNullInput,
+        Volatility::Immutable,
+        CalleeKind::Normal,
+        Type::Builtin(BuiltinType::Integer),
+        false,
+        false,
+        false,
+        0,
+    )
+}
+
+impl Context for SemanticFixture<'_> {
+    type Reference = ();
+    type Type = ();
+    type Operator = ();
+    type Function = ();
+    type Cast = ();
+    type OperatorFamily = ();
+    type Error = CanonicalizeError;
+
+    fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<(), ()>>, Self::Error> {
+        Ok(self.column_reference(expression)?.map(|_| Resolved {
+            reference: (),
+            evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Text)),
+        }))
+    }
+
+    fn callees(&mut self, call: &Function) -> Result<Vec<Callee<()>>, Self::Error> {
+        let Expr::BinaryOp { left, .. } = self.root else {
+            return Ok(Vec::new());
+        };
+        Ok(match left.as_ref() {
+            Expr::Function(function) if core::ptr::eq(function, call) => vec![length_callee()],
+            _ => Vec::new(),
+        })
+    }
+
+    fn function(&mut self, _: &()) -> Result<Option<Callee<()>>, Self::Error> {
+        Ok(Some(length_callee()))
+    }
+
+    fn operator(
+        &mut self,
+        _: &(),
+    ) -> Result<Option<OperatorDescription<(), (), (), ()>>, Self::Error> {
+        Ok(Some(OperatorDescription::builtin(
+            BinaryOperator::Eq,
+            Type::Builtin(BuiltinType::Boolean),
+        )))
+    }
+
+    fn operator_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<OperatorCoercions<(), (), ()>>, Self::Error> {
+        if !core::ptr::eq(expression, self.root) {
+            return Ok(None);
+        }
+        let Expr::BinaryOp { left, .. } = expression else {
+            return Ok(None);
+        };
+        Ok(Some(OperatorCoercions {
+            operator: (),
+            left: None,
+            right: matches!(left.as_ref(), Expr::Identifier(_)).then(text_input),
+        }))
+    }
+
+    fn membership_coercions(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<MembershipCoercions<(), (), ()>>, Self::Error> {
+        if !core::ptr::eq(expression, self.root) || !matches!(expression, Expr::In { .. }) {
+            return Ok(None);
+        }
+        Ok(Some(MembershipCoercions {
+            array: Some(ArrayCoercions {
+                comparison: OperatorCoercions {
+                    operator: (),
+                    left: None,
+                    right: None,
+                },
+                array: None,
+            }),
+            elements: vec![
+                MembershipElement::Array(Some(text_input())),
+                MembershipElement::Array(Some(text_input())),
+            ],
+        }))
+    }
+
+    fn call_resolution(
+        &mut self,
+        expression: &Expr,
+    ) -> Result<Option<CallResolution<(), (), ()>>, Self::Error> {
+        let Expr::BinaryOp { left, .. } = self.root else {
+            return Ok(None);
+        };
+        Ok(
+            (core::ptr::eq(left.as_ref(), expression) && matches!(expression, Expr::Function(_)))
+                .then(|| {
+                    CallResolution::Function(CallCoercions {
+                        parameters: None,
+                        function: (),
+                        arguments: vec![Some(text_input())],
+                    })
+                }),
+        )
+    }
+}
+
+impl SemanticContext for SemanticFixture<'_> {
+    fn column_reference(&self, occurrence: &Expr) -> Result<Option<&[Ident]>, CanonicalizeError> {
+        let column = match self.root {
+            Expr::BinaryOp { left, .. } => left.as_ref(),
+            Expr::In { expr, .. } => expr.as_ref(),
+            _ => return Ok(None),
+        };
+        Ok(match column {
+            Expr::Identifier(identifier) if core::ptr::eq(column, occurrence) => {
+                Some(core::slice::from_ref(identifier))
+            }
+            _ => None,
+        })
+    }
+
+    fn type_spelling(
+        &self,
+        data_type: &Type<()>,
+    ) -> Result<Option<Cow<'_, DataType>>, CanonicalizeError> {
+        Ok(match data_type {
+            Type::Builtin(BuiltinType::Text) => Some(Cow::Owned(DataType::Text)),
+            Type::Builtin(BuiltinType::Integer) => Some(Cow::Owned(DataType::Integer(None))),
+            Type::Builtin(BuiltinType::Boolean) => Some(Cow::Owned(DataType::Boolean)),
+            _ => None,
+        })
+    }
+
+    fn literal_cast(&self, _: &Expr) -> Result<Option<&Expr>, CanonicalizeError> {
+        Ok(None)
+    }
+}
+
+fn semantic(criterion: &mut Criterion) {
+    let dialect = PostgreSqlDialect {};
+    let canonicalizer = Canonicalizer::new(&dialect);
+    let mut group = criterion.benchmark_group("semantic");
+    for (name, sql) in SEMANTIC_CORPUS {
+        let expression = where_expr(sql);
+        let mut context = SemanticFixture { root: &expression };
+        group.bench_function(*name, |benchmark| {
+            benchmark.iter(|| {
+                let canonical = canonicalizer
+                    .normalize_with_context(
+                        black_box(&expression),
+                        black_box(&mut context),
+                        Site::Filter,
+                    )
+                    .unwrap();
+                black_box(canonical.hash())
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, shapes, sorting, entry_points, semantic);
 criterion_main!(benches);
