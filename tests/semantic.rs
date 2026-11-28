@@ -925,6 +925,49 @@ fn a_folded_literal_comparison_matches_its_deparse() {
 }
 
 #[test]
+fn a_converted_folded_number_takes_the_cast_of_its_cast_postgresql_stores() {
+    let constant = parse("('-1'::integer)::numeric");
+    let to_constant = Some(Conversion::Constant(&constant));
+    let declared = parse("n = -1");
+    let context = Evidence {
+        operators: vec![(
+            &declared,
+            OperatorCoercions {
+                left: None,
+                right: to_constant,
+            },
+        )],
+        ..Evidence::empty(&declared)
+    };
+    let canonical = normalize(&context).unwrap();
+    assert_eq!(canonical, "(n = CAST(CAST('-1' AS INTEGER) AS NUMERIC))");
+    let deparsed = parse("(n = ('-1'::integer)::numeric)");
+    assert_eq!(canonical, normalize(&Evidence::empty(&deparsed)).unwrap());
+
+    let array = "(n = ANY (ARRAY[('-1'::integer)::numeric, 2.5]))";
+    assert_eq!(
+        reconcile_membership(
+            "n IN (-1, 2.5)",
+            MembershipCoercions {
+                array: PLAIN_ARRAY,
+                elements: &[in_array(to_constant), in_array(None)],
+            },
+            array,
+        ),
+        "n = ANY(ARRAY[CAST(CAST('-1' AS INTEGER) AS NUMERIC), 2.5])"
+    );
+    reconcile_quantified(
+        "n = ANY (ARRAY[-1, 2.5])",
+        QuantifiedCoercions {
+            left: None,
+            elements: QuantifiedElements::Constructor(&[to_constant, None]),
+            array: None,
+        },
+        array,
+    );
+}
+
+#[test]
 fn a_conversion_goes_under_the_collation_as_postgresql_applies_it() {
     let text = data_type("TEXT");
     let to_text = Some(Conversion::Cast(&text));
@@ -1845,9 +1888,16 @@ fn proved_constants_are_spelled_without_consulting_the_context() {
 }
 
 #[test]
-fn a_written_cast_folds_only_into_a_literal_or_a_cast_of_one() {
+fn a_written_cast_folds_only_into_a_literal_or_a_chain_of_casts_over_one() {
     let written = parse("'7'::integer");
-    for constant in ["j", "int4(7)", "CAST(j AS INTEGER)"] {
+    for constant in [
+        "j",
+        "int4(7)",
+        "CAST(j AS INTEGER)",
+        "CAST(CAST(j AS INTEGER) AS NUMERIC)",
+        "CAST(int4(7) AS NUMERIC)",
+        "CAST(-(7::integer) AS NUMERIC)",
+    ] {
         let constant = parse(constant);
         let context = Evidence {
             casts: vec![(&written, Some(&constant))],

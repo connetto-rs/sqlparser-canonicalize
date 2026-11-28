@@ -1121,21 +1121,22 @@ fn coerced_operand_text(
     }
 }
 
-/// Spells a proved constant, which must be a literal or a cast of one, without consulting the
-/// semantic context, whose occurrences the constant's nodes are not.
+/// Spells a proved constant, which must be a literal or a chain of casts over one, without
+/// consulting the semantic context, whose occurrences the constant's nodes are not.
 fn constant_text(
     constant: &Expr,
     depth: usize,
     tight: bool,
     context: &RenderContext<'_>,
 ) -> Result<String, CanonicalizeError> {
-    let is_constant = match constant {
-        Expr::Cast { expr, .. } => is_literal(expr, context),
-        constant => is_literal(constant, context),
-    };
-    if !is_constant {
+    let mut operand = constant;
+    // A loop, because a tree built in code can nest deeper than the stack allows.
+    while let Expr::Cast { expr, .. } = operand {
+        operand = without_parentheses(expr);
+    }
+    if !is_literal(operand, context) {
         return Err(CanonicalizeError::Unsupported(
-            "A constant must be a literal or a cast of one".to_string(),
+            "A constant must be a literal or a chain of casts over one".to_string(),
         ));
     }
     let unproved = RenderContext {
