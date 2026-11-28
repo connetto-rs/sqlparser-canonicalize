@@ -21,6 +21,7 @@ struct Evidence<'a> {
     ranges: Vec<(&'a Expr, RangeCoercions<'a>)>,
     quantified: Vec<(&'a Expr, QuantifiedCoercions<'a>)>,
     calls: Vec<(&'a Expr, CallCoercions<'a>)>,
+    casts: Vec<(&'a Expr, Option<&'a Expr>)>,
     strict: bool,
 }
 
@@ -35,6 +36,7 @@ impl<'a> Evidence<'a> {
             ranges: Vec::new(),
             quantified: Vec::new(),
             calls: Vec::new(),
+            casts: Vec::new(),
             strict: false,
         }
     }
@@ -177,6 +179,22 @@ impl SemanticContext for Evidence<'_> {
         }
         Ok(None)
     }
+
+    fn literal_cast(&self, occurrence: &Expr) -> Result<Option<&Expr>, CanonicalizeError> {
+        if let Some((_, constant)) = self
+            .casts
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            return Ok(*constant);
+        }
+        if self.strict {
+            return Err(CanonicalizeError::Unsupported(
+                "foreign cast occurrence".into(),
+            ));
+        }
+        Ok(None)
+    }
 }
 
 fn parse(sql: &str) -> Expr {
@@ -256,6 +274,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         ranges: Vec::new(),
         quantified: Vec::new(),
         calls: vec![(operands(&source).0, CallCoercions { arguments: &[None] })],
+        casts: Vec::new(),
         strict: true,
     };
     let catalog_context = Evidence {
@@ -273,6 +292,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         ranges: Vec::new(),
         quantified: Vec::new(),
         calls: vec![(operands(&catalog).0, CallCoercions { arguments: &[None] })],
+        casts: vec![(operands(&catalog).1, None)],
         strict: true,
     };
     let source = normalize(&source_context).unwrap();
@@ -1458,6 +1478,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
             projection(source_query),
             CallCoercions { arguments: &[None] },
         )],
+        casts: Vec::new(),
         strict: true,
     };
     let catalog_context = Evidence {
@@ -1484,6 +1505,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
             projection(catalog_query),
             CallCoercions { arguments: &[None] },
         )],
+        casts: Vec::new(),
         strict: true,
     };
     let source = normalize(&source_context).unwrap();
@@ -1621,7 +1643,8 @@ fn provider_errors_are_not_silently_treated_as_missing_proofs() {
         ("weight > 0", "foreign operator occurrence"),
         ("weight IN (1, 2)", "foreign membership occurrence"),
         ("weight = ANY (ARRAY[1])", "foreign quantified occurrence"),
-        ("current_setting('a')", "foreign call occurrence"),
+        ("current_setting('a', true)", "foreign call occurrence"),
+        ("'7'::integer", "foreign cast occurrence"),
     ] {
         let root = parse(sql);
         let context = Evidence {
@@ -1743,4 +1766,118 @@ fn unquotable_column_and_field_roots_are_refused() {
             Err(CanonicalizeError::Unsupported(_))
         ));
     }
+}
+
+#[test]
+fn written_casts_of_literals_take_the_constants_postgresql_stores() {
+    let uuid = "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid";
+    let uuid_text = "(id = CAST(CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) AS TEXT))";
+    for (declared, constant, deparsed, canonical) in [
+        (
+            "id = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid::text",
+            uuid,
+            "(id = ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid)::text)",
+            uuid_text,
+        ),
+        (
+            "id = uuid 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::text",
+            uuid,
+            "(id = ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid)::text)",
+            uuid_text,
+        ),
+        (
+            "id = int4('7')::text",
+            "7",
+            "(id = (7)::text)",
+            "(id = CAST(7 AS TEXT))",
+        ),
+    ] {
+        let declared = parse(declared);
+        let constant = parse(constant);
+        let context = Evidence {
+            casts: vec![(cast_operand(operands(&declared).1), Some(&constant))],
+            ..Evidence::empty(&declared)
+        };
+        let declared = normalize(&context).unwrap();
+        assert_eq!(declared, canonical);
+        let deparsed = parse(deparsed);
+        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    }
+    for (declared, constant, canonical) in [
+        ("n = '007'::integer", "7", "(n = 7)"),
+        ("n = (-5)::integer", "-5", "(n = - 5)"),
+    ] {
+        let declared = parse(declared);
+        let constant = parse(constant);
+        let context = Evidence {
+            casts: vec![(operands(&declared).1, Some(&constant))],
+            ..Evidence::empty(&declared)
+        };
+        assert_eq!(normalize(&context).unwrap(), canonical);
+    }
+}
+
+#[test]
+fn proved_constants_are_spelled_without_consulting_the_context() {
+    let constant = parse("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
+    let canonical = "CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)";
+    let written = parse("'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid");
+    let context = Evidence {
+        casts: vec![(&written, Some(&constant))],
+        strict: true,
+        ..Evidence::empty(&written)
+    };
+    assert_eq!(normalize(&context).unwrap(), canonical);
+    let compared = parse("u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'");
+    let context = Evidence {
+        columns: vec![(operands(&compared).0, reference(&["u"]))],
+        operators: vec![(
+            &compared,
+            OperatorCoercions {
+                left: None,
+                right: Some(Conversion::Constant(&constant)),
+            },
+        )],
+        strict: true,
+        ..Evidence::empty(&compared)
+    };
+    assert_eq!(normalize(&context).unwrap(), format!("(u = {canonical})"));
+}
+
+#[test]
+fn a_written_cast_folds_only_into_a_literal_or_a_cast_of_one() {
+    let written = parse("'7'::integer");
+    for constant in ["j", "int4(7)", "CAST(j AS INTEGER)"] {
+        let constant = parse(constant);
+        let context = Evidence {
+            casts: vec![(&written, Some(&constant))],
+            ..Evidence::empty(&written)
+        };
+        assert!(matches!(
+            normalize(&context),
+            Err(CanonicalizeError::Unsupported(_))
+        ));
+    }
+}
+
+/// A strict context fails every occurrence it is asked about and lists no answer for, so these
+/// render only when the renderer leaves `TRY_CAST` and a cast over a cast unasked.
+#[test]
+fn only_written_casts_of_literals_are_asked_for_a_constant() {
+    let try_cast = parse("TRY_CAST('7' AS INTEGER)");
+    let context = Evidence {
+        strict: true,
+        ..Evidence::empty(&try_cast)
+    };
+    assert_eq!(normalize(&context).unwrap(), "TRY_CAST('7' AS INTEGER)");
+    let chain = parse("'7'::integer::text");
+    let context = Evidence {
+        casts: vec![(cast_operand(&chain), None)],
+        strict: true,
+        ..Evidence::empty(&chain)
+    };
+    assert_eq!(
+        normalize(&context).unwrap(),
+        "CAST(CAST('7' AS INTEGER) AS TEXT)"
+    );
 }

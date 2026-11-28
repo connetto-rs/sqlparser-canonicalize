@@ -17,7 +17,8 @@ pub enum Conversion<'a> {
     ///
     /// The constant must be a literal or a cast of one, and only a literal operand takes it. A
     /// literal under `COLLATE` takes it only when the constant's type is not collatable, because
-    /// the constant replaces the collated literal and PostgreSQL drops such a collation.
+    /// the constant replaces the collated literal and PostgreSQL drops such a collation. The
+    /// constant is spelled without consulting the semantic context.
     Constant(&'a Expr),
 }
 
@@ -226,7 +227,8 @@ pub trait SemanticContext {
     /// Every conversion is bound by the same proof obligations as
     /// [`operator_coercions`](Self::operator_coercions), and the proof must hold one entry per
     /// written argument. `None` keeps the arguments as written. A call the server reads as a
-    /// cast, or one collecting `VARIADIC` arguments into an array, has no proof here.
+    /// cast, or one collecting `VARIADIC` arguments into an array, has no proof here. A call with
+    /// one unnamed literal argument is first asked of [`literal_cast`](Self::literal_cast).
     ///
     /// # Errors
     /// Returns an error for a foreign occurrence or unavailable required proof.
@@ -234,4 +236,19 @@ pub trait SemanticContext {
         &self,
         occurrence: &Expr,
     ) -> Result<Option<CallCoercions<'_>>, CanonicalizeError>;
+
+    /// Returns the constant the server stores for a written cast of a literal, asked for every
+    /// `CAST` or `::` without `FORMAT` whose operand is a literal, signed or not, under any
+    /// parentheses, every typed string such as `UUID '...'`, and every plain call with one
+    /// unnamed literal argument, such as `int4('7')`.
+    ///
+    /// The constant must be a literal or a cast of one, proved to be the value and type the
+    /// server makes of the occurrence when it reads the expression. It replaces the occurrence
+    /// alone, so an enclosing cast stays as written, and it is spelled without consulting this
+    /// context. `None` keeps the cast as written, and for a call leaves its arguments to
+    /// [`call_coercions`](Self::call_coercions).
+    ///
+    /// # Errors
+    /// Returns an error for a foreign occurrence or unavailable required proof.
+    fn literal_cast(&self, occurrence: &Expr) -> Result<Option<&Expr>, CanonicalizeError>;
 }
