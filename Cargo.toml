@@ -22,7 +22,7 @@ std = ["sqlparser/recursive-protection", "dep:recursive", "sqlparser-expr-eval/s
 recursive = { version = "0.1.1", optional = true }
 seahash = { version = "4.1", default-features = false }
 # Follows apache main until a sqlparser release carries `Expr::In` with its `global` field.
-sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main", default-features = false }
+sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main", default-features = false, features = ["visitor"] }
 sqlparser-expr-eval = { version = "0.1", git = "https://github.com/connetto-rs/sqlparser-expr-eval", branch = "main", default-features = false }
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main", default-features = false }
 thiserror = { version = "2.0", default-features = false }

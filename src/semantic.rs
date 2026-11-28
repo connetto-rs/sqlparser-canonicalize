@@ -84,6 +84,15 @@ pub trait SemanticContext: Context<Error = CanonicalizeError> {
     /// Returns an error for a foreign occurrence or unavailable required proof.
     fn column_reference(&self, occurrence: &Expr) -> Result<Option<&[Ident]>, CanonicalizeError>;
 
+    /// Returns a search-path-safe spelling, with `None` forbidding operator respelling.
+    ///
+    /// # Errors
+    /// Returns an error when the output scope cannot be resolved.
+    fn operator_spelling(
+        &self,
+        identity: &Self::Operator,
+    ) -> Result<Option<Cow<'_, sqlparser::ast::BinaryOperator>>, CanonicalizeError>;
+
     /// Returns a search-path-safe spelling, with `None` forbidding type respelling.
     ///
     /// # Errors
@@ -128,6 +137,13 @@ impl Context for SchemaFree {
 }
 
 impl SemanticContext for SchemaFree {
+    fn operator_spelling(
+        &self,
+        _: &Self::Operator,
+    ) -> Result<Option<Cow<'_, sqlparser::ast::BinaryOperator>>, CanonicalizeError> {
+        Ok(None)
+    }
+
     fn column_reference(&self, _: &Expr) -> Result<Option<&[Ident]>, CanonicalizeError> {
         Ok(None)
     }

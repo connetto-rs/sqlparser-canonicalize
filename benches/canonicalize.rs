@@ -166,6 +166,18 @@ const SEMANTIC_CORPUS: &[(&str, &str)] = &[
     ("operator_conversion", "SELECT * FROM t WHERE s = 'a'"),
     ("in_list", "SELECT * FROM t WHERE s IN ('a', 'b')"),
     ("function_call", "SELECT * FROM t WHERE length('abc') = 3"),
+    (
+        "chain_implied_pair",
+        "SELECT * FROM t WHERE x > 3 AND x > 5",
+    ),
+    (
+        "chain_multiple_candidates",
+        "SELECT * FROM t WHERE x > 3 AND x > 5 AND x > 4",
+    ),
+    (
+        "chain_duplicate_then_implied",
+        "SELECT * FROM t WHERE x > 3 AND x > 3 AND x > 5",
+    ),
 ];
 
 struct SemanticFixture<'expression> {
@@ -199,13 +211,20 @@ fn length_callee() -> Callee<()> {
 impl Context for SemanticFixture<'_> {
     type Reference = ();
     type Type = ();
-    type Operator = ();
+    type Operator = BinaryOperator;
     type Function = ();
     type Cast = ();
     type OperatorFamily = ();
     type Error = CanonicalizeError;
 
     fn reference(&mut self, expression: &Expr) -> Result<Option<Resolved<(), ()>>, Self::Error> {
+        if matches!(expression, Expr::Identifier(name) if name.value == "x") {
+            return Ok(Some(Resolved {
+                reference: (),
+                evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Integer))
+                    .with_error(false),
+            }));
+        }
         Ok(self.column_reference(expression)?.map(|_| Resolved {
             reference: (),
             evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Text)),
@@ -228,10 +247,10 @@ impl Context for SemanticFixture<'_> {
 
     fn operator(
         &mut self,
-        _: &(),
-    ) -> Result<Option<OperatorDescription<(), (), (), ()>>, Self::Error> {
+        operator: &BinaryOperator,
+    ) -> Result<Option<OperatorDescription<BinaryOperator, (), (), ()>>, Self::Error> {
         Ok(Some(OperatorDescription::builtin(
-            BinaryOperator::Eq,
+            operator.clone(),
             Type::Builtin(BuiltinType::Boolean),
         )))
     }
@@ -239,7 +258,16 @@ impl Context for SemanticFixture<'_> {
     fn operator_coercions(
         &mut self,
         expression: &Expr,
-    ) -> Result<Option<OperatorCoercions<(), (), ()>>, Self::Error> {
+    ) -> Result<Option<OperatorCoercions<BinaryOperator, (), ()>>, Self::Error> {
+        if let Expr::BinaryOp { left, op, .. } = expression
+            && matches!(left.as_ref(), Expr::Identifier(name) if name.value == "x")
+        {
+            return Ok(Some(OperatorCoercions {
+                operator: op.clone(),
+                left: None,
+                right: None,
+            }));
+        }
         if !core::ptr::eq(expression, self.root) {
             return Ok(None);
         }
@@ -247,7 +275,7 @@ impl Context for SemanticFixture<'_> {
             return Ok(None);
         };
         Ok(Some(OperatorCoercions {
-            operator: (),
+            operator: BinaryOperator::Eq,
             left: None,
             right: matches!(left.as_ref(), Expr::Identifier(_)).then(text_input),
         }))
@@ -256,14 +284,14 @@ impl Context for SemanticFixture<'_> {
     fn membership_coercions(
         &mut self,
         expression: &Expr,
-    ) -> Result<Option<MembershipCoercions<(), (), ()>>, Self::Error> {
+    ) -> Result<Option<MembershipCoercions<BinaryOperator, (), ()>>, Self::Error> {
         if !core::ptr::eq(expression, self.root) || !matches!(expression, Expr::In { .. }) {
             return Ok(None);
         }
         Ok(Some(MembershipCoercions {
             array: Some(ArrayCoercions {
                 comparison: OperatorCoercions {
-                    operator: (),
+                    operator: BinaryOperator::Eq,
                     left: None,
                     right: None,
                 },
@@ -297,6 +325,13 @@ impl Context for SemanticFixture<'_> {
 }
 
 impl SemanticContext for SemanticFixture<'_> {
+    fn operator_spelling(
+        &self,
+        _: &Self::Operator,
+    ) -> Result<Option<Cow<'_, sqlparser::ast::BinaryOperator>>, CanonicalizeError> {
+        Ok(None)
+    }
+
     fn column_reference(&self, occurrence: &Expr) -> Result<Option<&[Ident]>, CanonicalizeError> {
         let column = match self.root {
             Expr::BinaryOp { left, .. } => left.as_ref(),

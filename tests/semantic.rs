@@ -81,6 +81,7 @@ struct Evidence<'a> {
     evaluations: Vec<(&'a Expr, evaluate::Evaluation<&'a DataType>)>,
     explicit_casts: Vec<(&'a Expr, Coercion<'a>)>,
     hidden_type: Option<BuiltinType>,
+    common_text: bool,
     strict: bool,
 }
 
@@ -100,12 +101,20 @@ impl<'a> Evidence<'a> {
             evaluations: Vec::new(),
             explicit_casts: Vec::new(),
             hidden_type: None,
+            common_text: false,
             strict: false,
         }
     }
 }
 
 impl SemanticContext for Evidence<'_> {
+    fn operator_spelling(
+        &self,
+        _: &Self::Operator,
+    ) -> Result<Option<Cow<'_, sqlparser::ast::BinaryOperator>>, CanonicalizeError> {
+        Ok(None)
+    }
+
     fn type_spelling(
         &self,
         identity: &Type<Self::Type>,
@@ -165,6 +174,29 @@ impl<'a> Context for Evidence<'a> {
         !self.call_casts.is_empty()
     }
 
+    fn common_type(
+        &mut self,
+        _: evaluate::CommonTypeKind,
+        inputs: &[&Expr],
+    ) -> Result<Option<evaluate::CommonType<Self::Cast, Self::Type>>, Self::Error> {
+        Ok(self.common_text.then(|| evaluate::CommonType {
+            target: Type::Builtin(BuiltinType::Text),
+            inputs: inputs
+                .iter()
+                .map(|input| {
+                    if matches!(input, Expr::Value(_)) {
+                        literal(BuiltinType::Text)
+                    } else {
+                        Coercion {
+                            target: Type::Builtin(BuiltinType::Text),
+                            steps: Vec::new(),
+                        }
+                    }
+                })
+                .collect(),
+        }))
+    }
+
     fn expression(
         &mut self,
         expression: &Expr,
@@ -208,7 +240,11 @@ impl<'a> Context for Evidence<'a> {
     ) -> Result<Option<evaluate::CastDescription<Self::Function>>, Self::Error> {
         Ok(Some(match evaluate::builtin_type(handle) {
             Some(target) => evaluate::CastDescription::Builtin {
-                source: BuiltinType::Text,
+                source: if matches!(target, BuiltinType::Numeric(_)) {
+                    BuiltinType::Integer
+                } else {
+                    BuiltinType::Text
+                },
                 target,
             },
             None => evaluate::CastDescription::Function {
@@ -520,6 +556,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         evaluations: Vec::new(),
         explicit_casts: Vec::new(),
         hidden_type: None,
+        common_text: false,
         strict: true,
     };
     let mut catalog_context = Evidence {
@@ -543,6 +580,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         evaluations: Vec::new(),
         explicit_casts: Vec::new(),
         hidden_type: None,
+        common_text: false,
         strict: true,
     };
     let source = normalize(&mut source_context).unwrap();
@@ -604,7 +642,7 @@ fn proved_postgresql_operators_match_their_deparse() {
             "n + 1",
             "NUMERIC",
             "(n + (1)::NUMERIC)",
-            "(n + CAST(1 AS NUMERIC))",
+            "(n + CAST('1' AS NUMERIC))",
         ),
     ] {
         let target = data_type(target);
@@ -794,7 +832,7 @@ fn proved_ranges_compare_each_bound_as_postgresql_stores_it() {
                 high: unconverted.clone(),
             },
             "((n >= (1)::numeric) AND (n <= 10.5))",
-            "((n >= CAST(1 AS NUMERIC)) AND (n <= 10.5))",
+            "((n >= CAST('1' AS NUMERIC)) AND (n <= 10.5))",
         ),
         (
             "v NOT BETWEEN 1 AND g",
@@ -885,10 +923,7 @@ fn boolean_connectives_are_never_asked_for_operand_conversions() {
         strict: true,
         ..Evidence::empty(&root)
     };
-    assert_eq!(
-        normalize(&mut context).unwrap(),
-        "(true AND (false OR true))"
-    );
+    assert_eq!(normalize(&mut context).unwrap(), "true");
 }
 
 /// Canonicalizes `declared` with `membership` proved for its root `IN` list and asserts that
@@ -945,7 +980,7 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
             },
             "(s = ANY (ARRAY['a'::text, 'b'::text]))",
         ),
-        "s = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])"
+        "s = ANY(CAST('{a,b}' AS TEXT[]))"
     );
     assert_eq!(
         reconcile_membership(
@@ -956,7 +991,7 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
             },
             "(s <> ALL (ARRAY['a'::text, 'b'::text]))",
         ),
-        "s != ALL(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])"
+        "s != ALL(CAST('{a,b}' AS TEXT[]))"
     );
     let to_varchar = Some(cast(&varchar));
     assert_eq!(
@@ -971,7 +1006,7 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
             },
             "((v)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))",
         ),
-        "CAST(v AS TEXT) = ANY(CAST(ARRAY[CAST('a' AS CHARACTER VARYING), CAST('b' AS CHARACTER VARYING)] AS TEXT[]))"
+        "CAST(v AS TEXT) = ANY(CAST('{a,b}' AS TEXT[]))"
     );
     let to_bpchar = Some(cast(&bpchar));
     reconcile_membership(
@@ -1003,7 +1038,7 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
             },
             "(i = ANY (ARRAY[1, 2]))",
         ),
-        "i = ANY(ARRAY[1, 2])"
+        "i = ANY(CAST('{1,2}' AS INTEGER[]))"
     );
     reconcile_membership(
         "i IN ('1', '2')",
@@ -1025,7 +1060,56 @@ fn proved_in_lists_match_postgresql_array_comparisons() {
             },
             "(i = ANY (ARRAY['-1'::integer, 2]))",
         ),
-        "i = ANY(ARRAY[CAST('-1' AS INTEGER), 2])"
+        "i = ANY(CAST('{-1,2}' AS INTEGER[]))"
+    );
+}
+
+#[test]
+fn computed_membership_array_matches_deparse() {
+    assert_eq!(
+        reconcile_membership(
+            "i IN (1, 2)",
+            MembershipCoercions {
+                array: plain_array(),
+                elements: vec![in_array(None), in_array(None)],
+            },
+            "(i = ANY (ARRAY[1, 2]))",
+        ),
+        "i = ANY(CAST('{1,2}' AS INTEGER[]))"
+    );
+}
+
+#[test]
+fn membership_and_resolved_constructor_share_constant_admission() {
+    let declared = parse("i IN ('1', '2')");
+    let deparsed = parse("i = ANY (ARRAY[1, 2])");
+    let mut declared_context = Evidence {
+        memberships: vec![(
+            &declared,
+            MembershipCoercions {
+                array: plain_array(),
+                elements: vec![
+                    in_array(Some(literal(BuiltinType::Integer))),
+                    in_array(Some(literal(BuiltinType::Integer))),
+                ],
+            },
+        )],
+        ..Evidence::empty(&declared)
+    };
+    let mut deparsed_context = Evidence {
+        quantified: vec![(
+            &deparsed,
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Constructor(vec![None, None]),
+                array: None,
+            },
+        )],
+        ..Evidence::empty(&deparsed)
+    };
+    assert_eq!(
+        normalize(&mut declared_context).unwrap(),
+        normalize(&mut deparsed_context).unwrap()
     );
 }
 
@@ -1082,7 +1166,7 @@ fn proved_in_lists_match_postgresql_comparison_chains() {
             },
             "(((s = ANY (ARRAY['a'::text, 'b'::text, 'c'::text])) OR (s = u)) OR (s = w))",
         ),
-        "(((s = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT), CAST('c' AS TEXT)])) OR (s = u)) OR (s = w))"
+        "(((s = ANY(CAST('{a,b,c}' AS TEXT[]))) OR (s = u)) OR (s = w))"
     );
     assert_eq!(
         reconcile_membership(
@@ -1138,10 +1222,7 @@ fn a_proved_in_list_nested_in_a_check_keeps_the_deparsed_grouping() {
     };
     let deparsed = parse("((v > 0) AND (s = ANY (ARRAY['a'::text, 'b'::text])))");
     let declared = normalize(&mut context).unwrap();
-    assert_eq!(
-        declared,
-        "((v > 0) AND (s = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])))"
-    );
+    assert_eq!(declared, "((v > 0) AND (s = ANY(CAST('{a,b}' AS TEXT[]))))");
     assert_eq!(
         declared,
         normalize(&mut Evidence::empty(&deparsed)).unwrap()
@@ -1188,6 +1269,34 @@ fn a_converted_folded_number_takes_the_cast_of_its_cast_postgresql_stores() {
         ..Evidence::empty(&deparsed)
     };
     assert_eq!(canonical, normalize(&mut stored).unwrap());
+
+    let array = "(n = ANY (ARRAY[('-1'::integer)::numeric, 2.5]))";
+    assert_eq!(
+        reconcile_membership(
+            "n IN (-1, 2.5)",
+            MembershipCoercions {
+                array: plain_array(),
+                elements: vec![
+                    in_array(Some(literal(BuiltinType::Numeric(None)))),
+                    in_array(None)
+                ],
+            },
+            array,
+        ),
+        "n = ANY(CAST('{-1,2.5}' AS NUMERIC[]))"
+    );
+    reconcile_quantified(
+        "n = ANY (ARRAY[-1, 2.5])",
+        QuantifiedCoercions::Scalar {
+            comparison: comparison(None, None),
+            elements: QuantifiedElements::Constructor(vec![
+                Some(literal(BuiltinType::Numeric(None))),
+                None,
+            ]),
+            array: None,
+        },
+        array,
+    );
 }
 
 #[test]
@@ -1362,7 +1471,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
             },
             "(c = ANY ((ARRAY['ab '::character varying, 'x'::character varying])::bpchar[]))",
         ),
-        "c = ANY(CAST(ARRAY[CAST('ab ' AS CHARACTER VARYING), CAST('x' AS CHARACTER VARYING)] AS bpchar[]))"
+        "c = ANY(CAST('{\"ab \",x}' AS bpchar[]))"
     );
     assert_eq!(
         reconcile_quantified(
@@ -1374,7 +1483,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
             },
             "(c = ANY (ARRAY['x'::character(2), ('ab '::character varying)::bpchar]))",
         ),
-        "c = ANY(ARRAY[CAST('x' AS CHARACTER(2)), CAST(CAST('ab ' AS CHARACTER VARYING) AS bpchar)])"
+        "c = ANY(ARRAY[CAST('x' AS CHARACTER(2)), CAST('ab ' AS bpchar)])"
     );
     reconcile_quantified(
         "c = ANY (ARRAY['ab '::text])",
@@ -1404,7 +1513,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
             },
             "((v)::text = ANY (ARRAY['a'::text, 'b'::text]))",
         ),
-        "CAST(v AS TEXT) = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])"
+        "CAST(v AS TEXT) = ANY(CAST('{a,b}' AS TEXT[]))"
     );
     assert_eq!(
         reconcile_quantified(
@@ -1416,7 +1525,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
             },
             "(s <> ALL ((ARRAY['a'::character varying, 'b'::character varying])::text[]))",
         ),
-        "s != ALL(CAST(ARRAY[CAST('a' AS CHARACTER VARYING), CAST('b' AS CHARACTER VARYING)] AS TEXT[]))"
+        "s != ALL(CAST('{a,b}' AS TEXT[]))"
     );
     assert_eq!(
         reconcile_quantified(
@@ -1428,7 +1537,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
             },
             "(s = ANY (ARRAY['a'::text, 'b'::text]))",
         ),
-        "s = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])"
+        "s = ANY(CAST('{a,b}' AS TEXT[]))"
     );
     reconcile_quantified(
         "c = ANY (CAST((ARRAY['a', 'b']) AS varchar[]))",
@@ -1677,12 +1786,12 @@ fn a_proved_quantified_comparison_nested_in_a_check_keeps_the_deparsed_grouping(
         (
             "i > 0 AND s = ANY (ARRAY['a'])",
             "((i > 0) AND (s = ANY (ARRAY['a'::text])))",
-            "((i > 0) AND (s = ANY(ARRAY[CAST('a' AS TEXT)])))",
+            "((i > 0) AND (s = ANY(CAST('{a}' AS TEXT[]))))",
         ),
         (
             "NOT (s = ANY (ARRAY['a']))",
             "(NOT (s = ANY (ARRAY['a'::text])))",
-            "NOT (s = ANY(ARRAY[CAST('a' AS TEXT)]))",
+            "NOT (s = ANY(CAST('{a}' AS TEXT[])))",
         ),
     ] {
         let declared = parse(declared);
@@ -1732,7 +1841,7 @@ fn a_pushed_cast_is_never_asked_as_an_identity() {
     };
     assert_eq!(
         normalize(&mut context).unwrap(),
-        "s = ANY(ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)])"
+        "s = ANY(CAST('{a,b}' AS TEXT[]))"
     );
 }
 
@@ -2032,6 +2141,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
         evaluations: Vec::new(),
         explicit_casts: Vec::new(),
         hidden_type: None,
+        common_text: false,
         strict: true,
     };
     let mut catalog_context = Evidence {
@@ -2061,6 +2171,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
         evaluations: Vec::new(),
         explicit_casts: Vec::new(),
         hidden_type: None,
+        common_text: false,
         strict: true,
     };
     let source = normalize(&mut source_context).unwrap();
@@ -2497,7 +2608,7 @@ fn resolved_type_name_calls_spell_their_conversion() {
 
 #[test]
 fn written_casts_of_literals_take_the_constants_postgresql_stores() {
-    let uuid_text = "(id = CAST(CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) AS TEXT))";
+    let uuid_text = "(id = CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS TEXT))";
     for (declared, deparsed, canonical) in [
         (
             "id = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid::text",
@@ -2512,7 +2623,7 @@ fn written_casts_of_literals_take_the_constants_postgresql_stores() {
         (
             "id = int4('7')::text",
             "(id = (7)::text)",
-            "(id = CAST(7 AS TEXT))",
+            "(id = CAST('7' AS TEXT))",
         ),
     ] {
         let declared = parse(declared);
@@ -2525,6 +2636,15 @@ fn written_casts_of_literals_take_the_constants_postgresql_stores() {
             context
                 .call_casts
                 .push((cast, literal(BuiltinType::Integer)));
+            context.explicit_casts.push((
+                operands(&declared).1,
+                Coercion {
+                    target: Type::Builtin(BuiltinType::Text),
+                    steps: vec![CoercionStep::AutomaticInOut {
+                        target: Type::Builtin(BuiltinType::Text),
+                    }],
+                },
+            ));
         }
         let declared = normalize(&mut context).unwrap();
         assert_eq!(declared, canonical);
@@ -2618,7 +2738,7 @@ fn a_cast_over_a_folded_constant_is_asked_as_a_whole_then_by_its_operand() {
         ..Evidence::empty(&declared)
     };
     let declared = normalize(&mut context).unwrap();
-    assert_eq!(declared, "(n = CAST(7 AS BIGINT))");
+    assert_eq!(declared, "(n = CAST('7' AS BIGINT))");
     let deparsed = parse("(n = (7)::bigint)");
     assert_eq!(
         declared,
@@ -2632,7 +2752,7 @@ fn written_intervals_take_the_constants_postgresql_stores() {
         (
             "d < (interval '90 minutes')::interval hour",
             "(d < '01:30:00'::interval hour)",
-            "(d < CAST('01:30:00' AS INTERVAL HOUR))",
+            "(d < CAST('01:00:00' AS INTERVAL HOUR))",
         ),
         (
             "d < interval '90 minutes' hour",
@@ -2671,7 +2791,7 @@ fn written_intervals_take_the_constants_postgresql_stores() {
 
 fn array_conversion<'a>(target: &'a DataType, element: Coercion<'a>) -> Coercion<'a> {
     Coercion {
-        target: Type::Catalog(target),
+        target: evaluate::builtin_type(target).map_or(Type::Catalog(target), Type::Builtin),
         steps: vec![CoercionStep::Array { element }],
     }
 }
@@ -2694,10 +2814,7 @@ fn varchar_membership_spells_the_array_element_conversion() {
         },
         "((v)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))",
     );
-    assert_eq!(
-        canonical,
-        "CAST(v AS TEXT) = ANY(CAST(ARRAY[CAST('a' AS CHARACTER VARYING), CAST('b' AS CHARACTER VARYING)] AS TEXT[]))"
-    );
+    assert_eq!(canonical, "CAST(v AS TEXT) = ANY(CAST('{a,b}' AS TEXT[]))");
 }
 
 #[test]
@@ -2716,10 +2833,7 @@ fn quantified_bpchar_spells_the_array_element_conversion() {
         },
         "(c = ANY ((ARRAY['ab '::character varying, 'x'::character varying])::bpchar[]))",
     );
-    assert_eq!(
-        canonical,
-        "c = ANY(CAST(ARRAY[CAST('ab ' AS CHARACTER VARYING), CAST('x' AS CHARACTER VARYING)] AS bpchar[]))"
-    );
+    assert_eq!(canonical, "c = ANY(CAST('{\"ab \",x}' AS bpchar[]))");
 }
 
 #[test]
@@ -3050,10 +3164,7 @@ fn pushed_cast_elements_use_explicit_conversion_plans() {
         },
         "(s = ANY (ARRAY['a'::text, (1)::text]))",
     );
-    assert_eq!(
-        canonical,
-        "s = ANY(ARRAY[CAST('a' AS TEXT), CAST(1 AS TEXT)])"
-    );
+    assert_eq!(canonical, "s = ANY(CAST('{a,1}' AS TEXT[]))");
 }
 
 #[test]
@@ -3082,11 +3193,11 @@ fn catalog_typed_strings_use_cast_syntax_without_a_value_proof() {
 #[test]
 fn empty_conversion_plans_keep_runtime_casts() {
     for (source, target, expected) in [
-        ("n = (2)::numeric", "numeric", "(n = CAST(2 AS NUMERIC))"),
+        ("n = (2)::numeric", "numeric", "(n = CAST('2' AS NUMERIC))"),
         (
             "c = ('x'::text)::bpchar",
             "bpchar",
-            "(c = CAST(CAST('x' AS TEXT) AS bpchar))",
+            "(c = CAST('x' AS bpchar))",
         ),
     ] {
         let expression = parse(source);
@@ -3106,4 +3217,282 @@ fn empty_conversion_plans_keep_runtime_casts() {
         };
         assert_eq!(normalize(&mut context).unwrap(), expected);
     }
+}
+
+#[test]
+fn a_proved_identity_cast_matches_the_deparse_that_drops_it() {
+    let declared = parse("id IN (SELECT team_id::uuid FROM members)");
+    let Expr::In {
+        expr: id,
+        target: InTarget::Subquery(query),
+        ..
+    } = &declared
+    else {
+        panic!("expected subquery");
+    };
+    let cast = query_projection(query);
+    let mut context = Evidence {
+        columns: vec![
+            (id, reference(&["id"])),
+            (cast_operand(cast), reference(&["members", "team_id"])),
+        ],
+        evaluations: vec![(
+            cast_operand(cast),
+            evaluate::Evaluation::unknown(Type::Builtin(BuiltinType::Uuid)),
+        )],
+        quantified: vec![(
+            &declared,
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Whole,
+                array: None,
+            },
+        )],
+        ..Evidence::empty(&declared)
+    };
+    let canonical = normalize(&mut context).unwrap();
+    assert_eq!(canonical, "id IN (SELECT members.team_id FROM members)");
+    let deparsed = parse("(id IN ( SELECT members.team_id FROM members))");
+    assert_eq!(
+        canonical,
+        normalize(&mut Evidence::empty(&deparsed)).unwrap()
+    );
+}
+
+#[test]
+fn interval_length_coercion_matches_both_deparsed_constants() {
+    let mut canonical = Vec::new();
+    for source in [
+        "at > now() - (interval '90 minutes')::interval hour",
+        "(at > (now() - '01:30:00'::interval hour))",
+        "(at > (now() - '01:00:00'::interval hour))",
+    ] {
+        let expression = parse(source);
+        let comparison = match &expression {
+            Expr::Nested(inner) => inner,
+            expression => expression,
+        };
+        let difference = match operands(comparison).1 {
+            Expr::Nested(inner) => inner,
+            expression => expression,
+        };
+        let occurrence = operands(difference).1;
+        let Expr::Cast { data_type, .. } = occurrence else {
+            panic!("expected interval cast");
+        };
+        let target = evaluate::builtin_type(data_type).unwrap();
+        let input = cast_operand(occurrence);
+        let stored = !matches!(input, Expr::Interval(_));
+        let mut context = Evidence {
+            casts: vec![(occurrence, stored), (input, true)],
+            explicit_casts: vec![(
+                occurrence,
+                if stored {
+                    literal(target)
+                } else {
+                    Coercion {
+                        target: Type::Builtin(target),
+                        steps: vec![CoercionStep::LengthCoercion {
+                            cast: data_type,
+                            typmod: target.typmod(),
+                        }],
+                    }
+                },
+            )],
+            ..Evidence::empty(&expression)
+        };
+        canonical.push(normalize(&mut context).unwrap());
+    }
+    assert_eq!(
+        canonical,
+        vec!["(at > (now() - CAST('01:00:00' AS INTERVAL HOUR)))"; 3]
+    );
+}
+
+#[test]
+fn typed_constants_have_one_spelling_across_proof_paths() {
+    for (input, target, expected) in [
+        ("'7'", "BIGINT", "(subject = CAST('7' AS BIGINT))"),
+        ("1", "NUMERIC", "(subject = CAST('1' AS NUMERIC))"),
+        ("1", "TEXT", "(subject = CAST('1' AS TEXT))"),
+        ("NULL", "BIGINT", "(subject = CAST(NULL AS BIGINT))"),
+    ] {
+        let target = evaluate::builtin_type(&data_type(target)).unwrap();
+        let written = parse(&format!("subject = CAST({input} AS {target})"));
+        for stored in [false, true] {
+            let mut context = Evidence {
+                casts: vec![(operands(&written).1, stored)],
+                ..Evidence::empty(&written)
+            };
+            assert_eq!(normalize(&mut context).unwrap(), expected);
+        }
+        let coerced = parse(&format!("subject = {input}"));
+        let mut context = Evidence {
+            operators: vec![(&coerced, comparison(None, Some(literal(target))))],
+            ..Evidence::empty(&coerced)
+        };
+        assert_eq!(normalize(&mut context).unwrap(), expected);
+    }
+}
+
+#[test]
+fn numeric_quantified_constants_match_the_stored_decision() {
+    let declared = parse("-1e3 = ANY ('{1}')");
+    let mut context = Evidence {
+        quantified: vec![(
+            &declared,
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Whole,
+                array: Some(literal(
+                    evaluate::builtin_type(&data_type("NUMERIC[]")).unwrap(),
+                )),
+            },
+        )],
+        ..Evidence::empty(&declared)
+    };
+    assert_eq!(normalize(&mut context).unwrap(), "false");
+    let stored = parse("'-1000'::numeric = ANY ('{1}'::numeric[])");
+    assert_eq!(normalize(&mut Evidence::empty(&stored)).unwrap(), "false");
+}
+
+#[test]
+fn common_type_conversions_spell_conditional_inputs() {
+    for (source, expected) in [
+        ("coalesce(s, 'x')", "coalesce(s, CAST('x' AS TEXT))"),
+        ("greatest(s, 'x')", "greatest(s, CAST('x' AS TEXT))"),
+        ("least(s, 'x')", "least(s, CAST('x' AS TEXT))"),
+        (
+            "CASE WHEN flag THEN s ELSE 'x' END",
+            "CASE WHEN flag THEN s ELSE CAST('x' AS TEXT) END",
+        ),
+    ] {
+        let expression = parse(source);
+        let mut evidence = Evidence {
+            common_text: true,
+            ..Evidence::empty(&expression)
+        };
+        assert_eq!(normalize(&mut evidence).unwrap(), expected, "{source}");
+    }
+}
+
+#[test]
+fn catalog_literal_inputs_keep_the_quantified_target_spelling() {
+    let expression = parse("'happy' = ANY (ARRAY[m])");
+    let target = data_type("mood");
+    let mut evidence = Evidence {
+        quantified: vec![(
+            &expression,
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(
+                    Some(Coercion {
+                        target: Type::Catalog(&target),
+                        steps: vec![CoercionStep::LiteralInput {
+                            type_name: Type::Catalog(&target),
+                        }],
+                    }),
+                    None,
+                ),
+                elements: QuantifiedElements::Whole,
+                array: None,
+            },
+        )],
+        ..Evidence::empty(&expression)
+    };
+    assert_eq!(
+        normalize(&mut evidence).unwrap(),
+        "CAST('happy' AS mood) = ANY(ARRAY[m])"
+    );
+}
+
+#[test]
+fn array_element_conversions_compose_with_collated_literal_inputs() {
+    let expression = parse("v IN ('a' COLLATE \"C\", 'b')");
+    let text = data_type("TEXT");
+    let mut evidence = Evidence {
+        memberships: vec![(
+            &expression,
+            MembershipCoercions {
+                array: Some(ArrayCoercions {
+                    comparison: comparison(Some(cast(&text)), None),
+                    array: Some(Coercion {
+                        target: Type::Builtin(BuiltinType::TextArray),
+                        steps: vec![CoercionStep::Array {
+                            element: cast(&text),
+                        }],
+                    }),
+                }),
+                elements: vec![
+                    in_array(Some(literal(BuiltinType::Varchar(None)))),
+                    in_array(Some(literal(BuiltinType::Varchar(None)))),
+                ],
+            },
+        )],
+        ..Evidence::empty(&expression)
+    };
+    assert_eq!(
+        normalize(&mut evidence).unwrap(),
+        "CAST(v AS TEXT) = ANY(ARRAY[CAST('a' AS TEXT) COLLATE \"C\", CAST('b' AS TEXT)])",
+    );
+}
+
+#[test]
+fn empty_constructor_retains_its_array_conversion() {
+    let expression = parse("v = ANY (ARRAY[])");
+    let text = data_type("TEXT");
+    let mut evidence = Evidence {
+        quantified: vec![(
+            &expression,
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Constructor(Vec::new()),
+                array: Some(Coercion {
+                    target: Type::Builtin(BuiltinType::TextArray),
+                    steps: vec![CoercionStep::Array {
+                        element: cast(&text),
+                    }],
+                }),
+            },
+        )],
+        ..Evidence::empty(&expression)
+    };
+    assert_eq!(
+        normalize(&mut evidence).unwrap(),
+        "v = ANY(CAST(ARRAY[] AS TEXT[]))",
+    );
+}
+
+#[test]
+fn composed_runtime_array_conversions_keep_each_cast() {
+    let expression = parse("c = ANY (ARRAY[d])");
+    let varchar = data_type("varchar");
+    let character = data_type("bpchar");
+    let mut evidence = Evidence {
+        quantified: vec![(
+            &expression,
+            QuantifiedCoercions::Scalar {
+                comparison: comparison(None, None),
+                elements: QuantifiedElements::Constructor(vec![Some(Coercion {
+                    target: Type::Builtin(BuiltinType::Varchar(None)),
+                    steps: vec![
+                        CoercionStep::DomainToBase {
+                            base: Type::Builtin(BuiltinType::Text),
+                        },
+                        CoercionStep::Relabel(&varchar),
+                    ],
+                })]),
+                array: Some(Coercion {
+                    target: Type::Builtin(BuiltinType::BpcharArray(None)),
+                    steps: vec![CoercionStep::Array {
+                        element: cast(&character),
+                    }],
+                }),
+            },
+        )],
+        ..Evidence::empty(&expression)
+    };
+    assert_eq!(
+        normalize(&mut evidence).unwrap(),
+        "c = ANY(ARRAY[CAST(CAST(d AS CHARACTER VARYING) AS bpchar)])",
+    );
 }
