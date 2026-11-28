@@ -93,6 +93,38 @@ pub struct RangeCoercions<'a> {
     pub high: OperatorCoercions<'a>,
 }
 
+/// How the right operand of a quantified comparison converts before the comparison.
+#[derive(Clone, Copy, Debug)]
+pub enum QuantifiedElements<'a> {
+    /// The right operand converts only as a whole, as one that is not an `ARRAY[...]`
+    /// constructor does.
+    Whole,
+    /// The right operand is an `ARRAY[...]` constructor, with each element's conversion into
+    /// the constructor's element type in element order.
+    Constructor(&'a [Option<Conversion<'a>>]),
+    /// The right operand is a cast over an `ARRAY[...]` constructor, which PostgreSQL pushes
+    /// into the constructor. The cast is dropped and each element takes its conversion into the
+    /// cast's element type, in element order.
+    ///
+    /// `ARRAY['a', 'b']::TEXT[]` is spelled `ARRAY[CAST('a' AS TEXT), CAST('b' AS TEXT)]`.
+    PushedCast(&'a [Option<Conversion<'a>>]),
+}
+
+/// Proved conversions of a quantified comparison, `left op ANY (right)`, `left op SOME (right)`
+/// or `left op ALL (right)`, applied where PostgreSQL applies them.
+///
+/// The comparison keeps its operator and quantifier, with `SOME` spelled `ANY`.
+#[derive(Clone, Copy, Debug)]
+pub struct QuantifiedCoercions<'a> {
+    /// The left operand's conversion.
+    pub left: Option<Conversion<'a>>,
+    /// The conversions of the right operand's elements.
+    pub elements: QuantifiedElements<'a>,
+    /// The conversion of the array the right operand yields once its elements convert, such
+    /// as the cast to `bpchar[]` PostgreSQL applies for a `bpchar` left operand.
+    pub array: Option<Conversion<'a>>,
+}
+
 /// Authorizes semantic rendering operations on exact occurrences in one immutable expression.
 ///
 /// Implementations own the semantic proof, including resolved operation and conversion identities,
@@ -162,4 +194,18 @@ pub trait SemanticContext {
         &self,
         occurrence: &Expr,
     ) -> Result<Option<RangeCoercions<'_>>, CanonicalizeError>;
+
+    /// Returns the proved conversions of an `ANY`, `SOME` or `ALL` comparison occurrence.
+    ///
+    /// Every conversion is bound by the same proof obligations as
+    /// [`operator_coercions`](Self::operator_coercions). `None` keeps the comparison as
+    /// written. A cast the right operand is written with is dropped only by
+    /// [`QuantifiedElements::PushedCast`].
+    ///
+    /// # Errors
+    /// Returns an error for a foreign occurrence or unavailable required proof.
+    fn quantified_coercions(
+        &self,
+        occurrence: &Expr,
+    ) -> Result<Option<QuantifiedCoercions<'_>>, CanonicalizeError>;
 }

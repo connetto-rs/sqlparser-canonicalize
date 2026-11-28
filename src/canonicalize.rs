@@ -7,10 +7,11 @@ use core::hash::{Hash, Hasher};
 
 use seahash::SeaHasher;
 use sqlparser::ast::{
-    AccessExpr, BinaryOperator, CastKind, CeilFloorKind, DateTimeField, Distinct, Expr,
-    ExtractSyntax, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
-    InTarget, Interval, LimitClause, ObjectName, Query, Select, SelectItem, SelectModifiers,
-    SetExpr, Statement, Subscript, TableAlias, TableFactor, TableInheritance, UnaryOperator, Value,
+    AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CastKind, CeilFloorKind, CharacterLength,
+    DataType, DateTimeField, Distinct, ExactNumberInfo, Expr, ExtractSyntax, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, Interval, LimitClause,
+    ObjectName, Query, Select, SelectItem, SelectModifiers, SetExpr, Statement, Subscript,
+    TableAlias, TableFactor, TableInheritance, TimezoneInfo, UnaryOperator, Value,
 };
 use sqlparser::dialect::{AnsiDialect, Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::keywords::ALL_KEYWORDS;
@@ -19,7 +20,7 @@ use sqlparser::tokenizer::Token;
 
 use crate::{
     CanonicalizeError, Conversion, MembershipCoercions, MembershipElement, OperatorCoercions,
-    PatternCoercions, SemanticContext,
+    PatternCoercions, QuantifiedCoercions, QuantifiedElements, SemanticContext,
 };
 
 const MAX_EXPR_DEPTH: usize = 128;
@@ -760,12 +761,12 @@ fn normalize_expr_inner(
             compare_op,
             right,
             is_some: _,
-        } => quantified_text(left, compare_op, "ANY", right, depth, context)?,
+        } => quantified_text(expr, left, compare_op, "ANY", right, depth, context)?,
         Expr::AllOp {
             left,
             compare_op,
             right,
-        } => quantified_text(left, compare_op, "ALL", right, depth, context)?,
+        } => quantified_text(expr, left, compare_op, "ALL", right, depth, context)?,
         Expr::MemberOf(member) => format!(
             "{} MEMBER OF({})",
             normalize_expr_inner(&member.value, depth + 1, true, context)?,
@@ -845,7 +846,7 @@ fn normalize_expr_inner(
                 CastKind::SafeCast => "SAFE_CAST",
             };
             let expr = normalize_expr_inner(expr, depth + 1, false, context)?;
-            format!("{keyword}({expr} AS {data_type})")
+            format!("{keyword}({expr} AS {})", type_text(data_type, context))
         }
         Expr::Convert {
             is_try,
@@ -863,9 +864,12 @@ fn normalize_expr_inner(
             }
             let target = match (data_type, charset) {
                 (Some(data_type), Some(charset)) => {
-                    format!(", {data_type} CHARACTER SET {charset}")
+                    format!(
+                        ", {} CHARACTER SET {charset}",
+                        type_text(data_type, context)
+                    )
                 }
-                (Some(data_type), None) => format!(", {data_type}"),
+                (Some(data_type), None) => format!(", {}", type_text(data_type, context)),
                 (None, Some(charset)) => format!(" USING {charset}"),
                 (None, None) => {
                     return Err(CanonicalizeError::Unsupported(
@@ -1017,7 +1021,7 @@ fn normalize_expr_inner(
                 ));
             }
             reject_lossy_quoting(&typed.value.value)?;
-            format!("{} {}", typed.data_type, typed.value)
+            format!("{} {}", type_text(&typed.data_type, context), typed.value)
         }
         Expr::Prefixed { prefix, value } => format!(
             "{prefix} {}",
@@ -1085,8 +1089,9 @@ fn coerced_operand_text(
     match conversion {
         Conversion::Cast(target) => {
             let mut text = format!(
-                "CAST({} AS {target})",
-                normalize_expr_inner(operand, depth + 1, false, context)?
+                "CAST({} AS {})",
+                normalize_expr_inner(operand, depth + 1, false, context)?,
+                type_text(target, context)
             );
             for (index, collation) in collations.iter().rev().enumerate() {
                 text = if index + 1 == collations.len() && !tight {
@@ -1179,7 +1184,7 @@ fn membership_text(
             let left = coerced_operand_text(subject, coercions.left, true, depth, context)?;
             let mut elements = format!("ARRAY[{}]", array.join(", "));
             if let Some(target) = coercions.array {
-                elements = format!("CAST({elements} AS {target})");
+                elements = format!("CAST({elements} AS {})", type_text(target, context));
             }
             let comparison = format!("{left} {operator} {quantifier}({elements})");
             if comparisons.as_slice().is_empty() {
@@ -1348,8 +1353,10 @@ fn pattern_match_text(
     Ok(format!("{subject} {operator} {pattern}{escape}"))
 }
 
-/// Spells `left operator quantifier(right)` for `ANY` and `ALL`.
+/// Spells `left operator quantifier(right)` for `ANY` and `ALL`, with the conversions proved for
+/// `occurrence`.
 fn quantified_text(
+    occurrence: &Expr,
     left: &Expr,
     operator: &BinaryOperator,
     quantifier: &str,
@@ -1357,10 +1364,119 @@ fn quantified_text(
     depth: usize,
     context: &RenderContext<'_>,
 ) -> Result<String, CanonicalizeError> {
-    let left = normalize_expr_inner(left, depth + 1, true, context)?;
+    let coercions = context
+        .evidence()
+        .map(|evidence| evidence.quantified_coercions(occurrence))
+        .transpose()?
+        .flatten();
+    let left = coerced_operand_text(
+        left,
+        coercions.and_then(|coercions| coercions.left),
+        true,
+        depth,
+        context,
+    )?;
     let operator = operator_text(operator)?;
-    let right = argument_text(right, depth, context)?;
+    let right = match coercions {
+        None
+        | Some(QuantifiedCoercions {
+            elements: QuantifiedElements::Whole,
+            array: None,
+            ..
+        }) => argument_text(right, depth, context)?,
+        Some(coercions) => format!(
+            "({})",
+            quantified_array_text(right, &coercions, depth, context)?
+        ),
+    };
     Ok(format!("{left} {operator} {quantifier}{right}"))
+}
+
+/// Spells the right operand of a quantified comparison with its elements and the array it yields
+/// converted as proved.
+fn quantified_array_text(
+    right: &Expr,
+    coercions: &QuantifiedCoercions<'_>,
+    depth: usize,
+    context: &RenderContext<'_>,
+) -> Result<String, CanonicalizeError> {
+    let inconsistent = |reason: &str| CanonicalizeError::Unsupported(reason.to_string());
+    let (constructor, conversions) = match coercions.elements {
+        QuantifiedElements::Whole => {
+            if matches!(without_parentheses(right), Expr::Subquery(_)) {
+                return Err(inconsistent(
+                    "A quantified subquery yields rows, never an array to convert",
+                ));
+            }
+            return coerced_operand_text(right, coercions.array, false, depth, context);
+        }
+        QuantifiedElements::Constructor(conversions) => match without_parentheses(right) {
+            Expr::Array(constructor) => (constructor, conversions),
+            _ => {
+                return Err(inconsistent(
+                    "A constructor proof needs an ARRAY constructor on the right",
+                ));
+            }
+        },
+        QuantifiedElements::PushedCast(conversions) => match pushed_cast_constructor(right) {
+            Some(constructor) => (constructor, conversions),
+            None => {
+                return Err(inconsistent(
+                    "A pushed cast proof needs a cast over an ARRAY constructor on the right",
+                ));
+            }
+        },
+    };
+    if conversions.len() != constructor.elem.len() {
+        return Err(inconsistent(
+            "A quantified proof must convert every array element",
+        ));
+    }
+    let elements = constructor
+        .elem
+        .iter()
+        .zip(conversions)
+        .map(|(element, conversion)| {
+            coerced_operand_text(element, *conversion, false, depth + 1, context)
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    let keyword = if constructor.named { "ARRAY" } else { "" };
+    let text = format!("{keyword}[{elements}]");
+    match coercions.array {
+        None => Ok(text),
+        Some(Conversion::Cast(target)) => {
+            Ok(format!("CAST({text} AS {})", type_text(target, context)))
+        }
+        Some(Conversion::Constant(_)) => Err(inconsistent(
+            "Only a literal converts to a constant, and an ARRAY constructor is none",
+        )),
+    }
+}
+
+/// Returns the `ARRAY[...]` constructor under a cast, which PostgreSQL pushes into its elements.
+fn pushed_cast_constructor(expr: &Expr) -> Option<&Array> {
+    let Expr::Cast {
+        kind: CastKind::Cast | CastKind::DoubleColon,
+        expr,
+        data_type: _,
+        format: None,
+    } = without_parentheses(expr)
+    else {
+        return None;
+    };
+    match without_parentheses(expr) {
+        Expr::Array(constructor) => Some(constructor),
+        _ => None,
+    }
+}
+
+/// Returns `expr` without the parentheses enclosing it.
+fn without_parentheses(mut expr: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
 }
 
 /// Spells the parenthesized argument of `ANY`, `ALL` or `LIKE ANY`. A tuple or a subquery
@@ -1371,15 +1487,98 @@ fn argument_text(
     context: &RenderContext<'_>,
 ) -> Result<String, CanonicalizeError> {
     let text = normalize_expr_inner(argument, depth + 1, false, context)?;
-    let mut inner = argument;
-    while let Expr::Nested(nested) = inner {
-        inner = nested;
+    Ok(
+        if matches!(
+            without_parentheses(argument),
+            Expr::Tuple(_) | Expr::Subquery(_)
+        ) {
+            text
+        } else {
+            format!("({text})")
+        },
+    )
+}
+
+/// Spells a written type name.
+///
+/// Under PostgreSQL every keyword spelling its grammar reads as one type takes the spelling
+/// PostgreSQL deparses, and array dimensions and bounds, which it ignores, collapse into one
+/// `[]`. Quoted, custom and search-path names such as `"char"`, `bpchar` and `int4` keep their
+/// spelling, because they are looked up and can name another type.
+fn type_text(data_type: &DataType, context: &RenderContext<'_>) -> String {
+    if !context.canonicalizer.type_keywords_are_synonyms {
+        return data_type.to_string();
     }
-    Ok(if matches!(inner, Expr::Tuple(_) | Expr::Subquery(_)) {
-        text
-    } else {
-        format!("({text})")
+    let mut element = data_type;
+    let mut array = false;
+    while let DataType::Array(
+        ArrayElemTypeDef::SquareBracket(inner, _) | ArrayElemTypeDef::Qualified(inner, _),
+    ) = element
+    {
+        element = inner;
+        array = true;
+    }
+    let mut text = postgres_keyword_type(element)
+        .map_or_else(|| element.to_string(), |keyword| keyword.to_string());
+    if array {
+        text.push_str("[]");
+    }
+    text
+}
+
+/// Returns the type a PostgreSQL keyword type name reads as, in the spelling PostgreSQL deparses,
+/// or `None` for a name PostgreSQL reads one way only or does not read as a keyword type.
+fn postgres_keyword_type(data_type: &DataType) -> Option<DataType> {
+    Some(match *data_type {
+        DataType::Int(None) => DataType::Integer(None),
+        // A character type without a length holds one character, which `bpchar` does not.
+        DataType::Character(length)
+        | DataType::Char(length)
+        | DataType::Nchar(length)
+        | DataType::NationalCharacter(length)
+        | DataType::NationalChar(length) => DataType::Character(Some(
+            postgres_length(length)?.unwrap_or(CharacterLength::IntegerLength {
+                length: 1,
+                unit: None,
+            }),
+        )),
+        DataType::CharacterVarying(length)
+        | DataType::CharVarying(length)
+        | DataType::Varchar(length)
+        | DataType::NcharVarying(length)
+        | DataType::NationalCharacterVarying(length)
+        | DataType::NationalCharVarying(length) => {
+            DataType::CharacterVarying(postgres_length(length)?)
+        }
+        DataType::Numeric(precision) | DataType::Decimal(precision) | DataType::Dec(precision) => {
+            DataType::Numeric(match precision {
+                ExactNumberInfo::Precision(digits) => ExactNumberInfo::PrecisionAndScale(digits, 0),
+                precision => precision,
+            })
+        }
+        DataType::Float(ExactNumberInfo::Precision(1..=24)) => DataType::Real,
+        DataType::Float(ExactNumberInfo::None | ExactNumberInfo::Precision(25..=53)) => {
+            DataType::DoublePrecision
+        }
+        DataType::Timestamp(precision, TimezoneInfo::None) => {
+            DataType::Timestamp(precision, TimezoneInfo::WithoutTimeZone)
+        }
+        DataType::Time(precision, TimezoneInfo::None) => {
+            DataType::Time(precision, TimezoneInfo::WithoutTimeZone)
+        }
+        DataType::Bit(None) => DataType::Bit(Some(1)),
+        _ => return None,
     })
+}
+
+/// Returns a character length PostgreSQL reads, as `Some(None)` when there is none, or `None`
+/// for a length PostgreSQL cannot read, such as `MAX` or one with a unit.
+const fn postgres_length(length: Option<CharacterLength>) -> Option<Option<CharacterLength>> {
+    match length {
+        None => Some(None),
+        Some(length @ CharacterLength::IntegerLength { unit: None, .. }) => Some(Some(length)),
+        Some(_) => None,
+    }
 }
 
 /// Refuses a call to a function named `ANY`, `SOME` or `ALL`.
@@ -1972,6 +2171,9 @@ pub struct Canonicalizer<'a> {
     qualifier_folding: Folding,
     /// Whether a bare `TRUE` is always the boolean, and never a column named `true`.
     true_is_reserved: bool,
+    /// Whether type keywords the grammar reads as one type, such as `INT` and `INTEGER`, are
+    /// spelled one way.
+    type_keywords_are_synonyms: bool,
     /// Whether `+` only adds numbers, so `a + b` and `b + a` are one value.
     plus_is_numeric: bool,
     /// Whether comparing two operands uses the same collation in either order.
@@ -2010,6 +2212,9 @@ impl<'a> Canonicalizer<'a> {
             folding,
             qualifier_folding,
             true_is_reserved,
+            // MySQL reads a `CHAR` cast without a length as unlimited, so the spellings
+            // PostgreSQL reads as one type are merged under PostgreSQL alone.
+            type_keywords_are_synonyms: dialect.is::<PostgreSqlDialect>(),
             plus_is_numeric,
             collation_is_symmetric,
         }

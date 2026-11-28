@@ -1203,10 +1203,10 @@ fn casts_share_one_spelling() {
     assert_canonical(
         &PostgreSqlDialect {},
         &[
-            ("CAST(A AS INT) = 1", "(1 = CAST(a AS INT))"),
-            ("A::INT = 1", "(1 = CAST(a AS INT))"),
-            ("(a)::INT = 1", "(1 = CAST(a AS INT))"),
-            ("cast((a + 1) as int) = 1", "(1 = CAST((1 + a) AS INT))"),
+            ("CAST(A AS INT) = 1", "(1 = CAST(a AS INTEGER))"),
+            ("A::INT = 1", "(1 = CAST(a AS INTEGER))"),
+            ("(a)::INT = 1", "(1 = CAST(a AS INTEGER))"),
+            ("cast((a + 1) as int) = 1", "(1 = CAST((1 + a) AS INTEGER))"),
         ],
     );
     assert_canonical(
@@ -1221,6 +1221,122 @@ fn casts_share_one_spelling() {
             ("TRY_CAST(a AS INT) = 1", "(1 = TRY_CAST(a AS INT))"),
             ("a::INT = 1", "(1 = CAST(a AS INT))"),
         ],
+    );
+}
+
+#[test]
+fn postgresql_type_keywords_naming_one_type_share_its_deparsed_spelling() {
+    let canonicalizer = Canonicalizer::new(&PostgreSqlDialect {});
+    let spell = |spelling: &str| {
+        canonicalizer.normalize_sql(&format!(
+            "SELECT * FROM t WHERE CAST(a AS {spelling}) IS NULL"
+        ))
+    };
+    for (spellings, canonical) in [
+        (&["INT", "INTEGER"][..], "INTEGER"),
+        (
+            &[
+                "CHAR",
+                "CHARACTER",
+                "NCHAR",
+                "CHAR(1)",
+                "NATIONAL CHARACTER",
+            ],
+            "CHARACTER(1)",
+        ),
+        (
+            &["CHAR(2)", "CHARACTER(2)", "NCHAR(2)", "NATIONAL CHAR(2)"],
+            "CHARACTER(2)",
+        ),
+        (
+            &[
+                "VARCHAR",
+                "CHAR VARYING",
+                "CHARACTER VARYING",
+                "NCHAR VARYING",
+            ],
+            "CHARACTER VARYING",
+        ),
+        (
+            &[
+                "VARCHAR(3)",
+                "NATIONAL CHARACTER VARYING(3)",
+                "NATIONAL CHAR VARYING(3)",
+            ],
+            "CHARACTER VARYING(3)",
+        ),
+        (&["DEC", "DECIMAL", "NUMERIC"], "NUMERIC"),
+        (&["DEC(5)", "DECIMAL(5,0)", "NUMERIC(5)"], "NUMERIC(5,0)"),
+        (&["FLOAT(1)", "FLOAT(24)", "REAL"], "REAL"),
+        (
+            &["FLOAT", "FLOAT(25)", "FLOAT(53)", "DOUBLE PRECISION"],
+            "DOUBLE PRECISION",
+        ),
+        (
+            &["TIMESTAMP(3)", "TIMESTAMP(3) WITHOUT TIME ZONE"],
+            "TIMESTAMP(3) WITHOUT TIME ZONE",
+        ),
+        (
+            &["TIME", "TIME WITHOUT TIME ZONE"],
+            "TIME WITHOUT TIME ZONE",
+        ),
+        (&["BIT", "BIT(1)"], "BIT(1)"),
+        (
+            &[
+                "INT[]",
+                "INT[3]",
+                "INT[][]",
+                "INT ARRAY",
+                "INTEGER ARRAY[4]",
+            ],
+            "INTEGER[]",
+        ),
+        (&["bpchar[][]", "bpchar[2]"], "bpchar[]"),
+    ] {
+        for spelling in spellings {
+            assert_eq!(
+                spell(spelling).as_deref(),
+                Ok(format!("CAST(a AS {canonical}) IS NULL").as_str()),
+                "{spelling}"
+            );
+        }
+    }
+    // Looked-up names can name another type, and a `bpchar` has no length limit.
+    for kept in [
+        "INT4",
+        "bpchar",
+        "\"char\"",
+        "TEXT",
+        "BOOL",
+        "TIMESTAMPTZ",
+        "TIMESTAMP WITH TIME ZONE",
+        "FLOAT(54)",
+        "public.\"varchar\"",
+    ] {
+        assert_eq!(
+            spell(kept).as_deref(),
+            Ok(format!("CAST(a AS {kept}) IS NULL").as_str()),
+            "{kept}"
+        );
+    }
+    assert_canonical(
+        &PostgreSqlDialect {},
+        &[(
+            "a = TIMESTAMP '2020-01-01'",
+            "(TIMESTAMP WITHOUT TIME ZONE '2020-01-01' = a)",
+        )],
+    );
+}
+
+#[test]
+fn type_keywords_keep_their_spelling_outside_postgresql() {
+    assert_canonical(
+        &MySqlDialect {},
+        &[("CAST(a AS CHAR) = 'x'", "('x' = CAST(a AS CHAR))")],
+    );
+    assert_canonical(
+        &GenericDialect {},
+        &[("CAST(a AS VARCHAR) = 'x'", "('x' = CAST(a AS VARCHAR))")],
     );
 }
 

@@ -13,7 +13,7 @@ mod semantic;
 pub use canonicalize::{Canonicalizer, hash_canonical};
 pub use semantic::{
     ArrayCoercions, Conversion, MembershipCoercions, MembershipElement, OperatorCoercions,
-    PatternCoercions, RangeCoercions, SemanticContext,
+    PatternCoercions, QuantifiedCoercions, QuantifiedElements, RangeCoercions, SemanticContext,
 };
 
 /// Why a predicate could not be turned into canonical text.
