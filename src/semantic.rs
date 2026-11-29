@@ -113,9 +113,12 @@ pub enum QuantifiedElements<'a> {
 }
 
 /// Proved conversions of a quantified comparison, `left op ANY (right)`, `left op SOME (right)`
-/// or `left op ALL (right)`, applied where PostgreSQL applies them.
+/// or `left op ALL (right)`, or of a subquery membership, `left IN (subquery)` or
+/// `left NOT IN (subquery)`, applied where PostgreSQL applies them.
 ///
-/// The comparison keeps its operator and quantifier, with `SOME` spelled `ANY`.
+/// The comparison keeps its operator and quantifier, with `SOME` spelled `ANY`. A subquery
+/// membership resolves `left = ANY (subquery)`, which PostgreSQL stores as `left IN (subquery)`
+/// and, for `NOT IN`, as `NOT (left IN (subquery))`, so its proof converts only `left`.
 #[derive(Clone, Copy, Debug)]
 pub struct QuantifiedCoercions<'a> {
     /// The left operand's conversion.
@@ -208,12 +211,16 @@ pub trait SemanticContext {
         occurrence: &Expr,
     ) -> Result<Option<RangeCoercions<'_>>, CanonicalizeError>;
 
-    /// Returns the proved conversions of an `ANY`, `SOME` or `ALL` comparison occurrence.
+    /// Returns the proved conversions of an `ANY`, `SOME` or `ALL` comparison occurrence, and of
+    /// an `IN` or `NOT IN` subquery occurrence, which PostgreSQL resolves to an `= ANY`
+    /// comparison in both cases.
     ///
     /// Every conversion is bound by the same proof obligations as
     /// [`operator_coercions`](Self::operator_coercions). `None` keeps the comparison as
     /// written. A cast the right operand is written with is dropped only by
-    /// [`QuantifiedElements::PushedCast`] or [`identity_cast`](Self::identity_cast).
+    /// [`QuantifiedElements::PushedCast`] or [`identity_cast`](Self::identity_cast). A subquery
+    /// membership is then spelled as PostgreSQL stores it, and its proof must convert neither
+    /// the subquery's rows nor an array, as [`QuantifiedElements::Whole`] with no `array`.
     ///
     /// # Errors
     /// Returns an error for a foreign occurrence or unavailable required proof.
