@@ -1836,6 +1836,40 @@ fn a_call_proof_must_hold_one_conversion_per_written_argument() {
 }
 
 #[test]
+fn a_counted_subquery_matches_its_deparse() {
+    let declared = parse("(SELECT count(*) FROM paper_shares) > 0");
+    let deparsed = parse("(( SELECT count(*) AS count FROM paper_shares) > 0)");
+    let context = Evidence {
+        calls: vec![(
+            projection(operands(&declared).0),
+            CallCoercions { arguments: &[None] },
+        )],
+        ..Evidence::empty(&declared)
+    };
+    let declared = normalize(&context).unwrap();
+    assert_eq!(declared, "((SELECT count(*) FROM paper_shares) > 0)");
+    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+}
+
+#[test]
+fn a_star_argument_takes_no_conversion() {
+    let root = parse("(SELECT count(*) FROM paper_shares) > 0");
+    let text = data_type("TEXT");
+    let proof = [Some(Conversion::Cast(&text))];
+    let context = Evidence {
+        calls: vec![(
+            projection(operands(&root).0),
+            CallCoercions { arguments: &proof },
+        )],
+        ..Evidence::empty(&root)
+    };
+    assert!(matches!(
+        normalize(&context),
+        Err(CanonicalizeError::Unsupported(_))
+    ));
+}
+
+#[test]
 fn empty_proved_column_references_are_refused() {
     let root = parse("weight");
     let context = Evidence {

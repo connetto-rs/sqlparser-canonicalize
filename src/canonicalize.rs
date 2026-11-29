@@ -36,6 +36,9 @@ enum Rendering<'a> {
 struct RenderContext<'a> {
     canonicalizer: &'a Canonicalizer<'a>,
     rendering: Rendering<'a>,
+    /// Whether the expression sits in a subquery's projection, the one place a call may take the
+    /// `*` argument of an aggregate such as `count(*)`.
+    in_projection: bool,
 }
 
 impl<'a> RenderContext<'a> {
@@ -60,6 +63,7 @@ impl<'a> Canonicalizer<'a> {
         let context = RenderContext {
             canonicalizer: self,
             rendering: Rendering::SchemaFree,
+            in_projection: false,
         };
         let canonical = normalize_sql_inner(sql, &context)?;
         confirm_reads_back_as_itself(canonical, &context)
@@ -77,6 +81,7 @@ impl<'a> Canonicalizer<'a> {
         let context = RenderContext {
             canonicalizer: self,
             rendering: Rendering::SchemaFree,
+            in_projection: false,
         };
         let canonical = normalize_where_clause_inner(where_expr, &context)?;
         confirm_reads_back_as_itself(canonical, &context)
@@ -96,6 +101,7 @@ impl<'a> Canonicalizer<'a> {
         let context = RenderContext {
             canonicalizer: self,
             rendering: Rendering::Semantic(Some(evidence)),
+            in_projection: false,
         };
         let canonical = normalize_expr_inner(evidence.expression(), 0, false, &context)?;
         let replay = RenderContext {
@@ -1154,6 +1160,7 @@ fn constant_text(
     let unproved = RenderContext {
         canonicalizer: context.canonicalizer,
         rendering: Rendering::Semantic(None),
+        in_projection: false,
     };
     normalize_expr_inner(constant, depth + 1, tight, &unproved)
 }
@@ -1800,18 +1807,24 @@ fn subquery_text(
     if !with_hints.is_empty() || !partitions.is_empty() || !index_directives.is_empty() {
         return Err(unsupported("a table hint"));
     }
+    let projection = RenderContext {
+        in_projection: true,
+        ..*context
+    };
     let items = select
         .projection
         .iter()
         .map(|item| match item {
-            SelectItem::UnnamedExpr(expr) => normalize_expr_inner(expr, depth + 1, false, context),
+            SelectItem::UnnamedExpr(expr) => {
+                normalize_expr_inner(expr, depth + 1, false, &projection)
+            }
             SelectItem::ExprWithAlias { expr, .. }
                 if context.is_semantic()
                     && context.canonicalizer.dialect.is::<PostgreSqlDialect>()
                     && scalar
                     && select.projection.len() == 1 =>
             {
-                normalize_expr_inner(expr, depth + 1, false, context)
+                normalize_expr_inner(expr, depth + 1, false, &projection)
             }
             SelectItem::Wildcard(options)
                 if options.opt_ilike.is_none()
@@ -1864,6 +1877,10 @@ fn subquery_text(
             context,
         )?);
     }
+    let filter_context = RenderContext {
+        in_projection: false,
+        ..*context
+    };
     // `WHERE TRUE` keeps every row, as a missing `WHERE` does, where `TRUE` is reserved.
     if let Some(filter) = select
         .selection
@@ -1871,7 +1888,12 @@ fn subquery_text(
         .filter(|filter| !(context.canonicalizer.true_is_reserved && is_true(filter)))
     {
         text.push_str(" WHERE ");
-        text.push_str(&normalize_expr_inner(filter, depth + 1, false, context)?);
+        text.push_str(&normalize_expr_inner(
+            filter,
+            depth + 1,
+            false,
+            &filter_context,
+        )?);
     }
     Ok(text)
 }
@@ -1946,7 +1968,9 @@ fn is_plain_call(function: &Function) -> bool {
 /// Spells call arguments in written order, each under its proved conversion when `conversions`
 /// holds one per argument, and a named argument as `name => value`.
 ///
-/// Every value is enclosed so it cannot read back as special call syntax.
+/// Every value is enclosed so it cannot read back as special call syntax. A `*` is spelled only
+/// as the sole unnamed argument of a call in a subquery's projection, the row argument of an
+/// aggregate such as `count(*)`.
 fn append_function_args(
     text: &mut String,
     args: &[FunctionArg],
@@ -1988,8 +2012,20 @@ fn append_function_args(
                 return Err(refused("a function argument named by an expression"));
             }
         };
-        let FunctionArgExpr::Expr(value) = value else {
-            return Err(refused("a wildcard function argument"));
+        let value = match value {
+            FunctionArgExpr::Expr(value) => value,
+            FunctionArgExpr::Wildcard
+                if context.in_projection && name.is_none() && args.len() == 1 =>
+            {
+                if conversions.is_some_and(|conversions| conversions[index].is_some()) {
+                    return Err(CanonicalizeError::Unsupported(
+                        "A `*` call argument takes no conversion".to_string(),
+                    ));
+                }
+                text.push('*');
+                continue;
+            }
+            _ => return Err(refused("a wildcard function argument")),
         };
         if index > 0 {
             text.push_str(", ");
