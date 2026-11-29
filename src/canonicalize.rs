@@ -458,6 +458,13 @@ fn normalize_expr_inner(
         return constant_text(constant, depth, tight_parent, context);
     }
 
+    if let Some(constructor) = cast_constructor(expr)
+        && let Some(evidence) = context.evidence()
+        && let Some(conversions) = evidence.constructor_cast(expr)?
+    {
+        return constructor_text(constructor, conversions, depth, context);
+    }
+
     if let Expr::Cast {
         kind: CastKind::Cast | CastKind::DoubleColon,
         expr: operand,
@@ -1538,18 +1545,39 @@ fn quantified_array_text(
                 ));
             }
         },
-        QuantifiedElements::PushedCast(conversions) => match pushed_cast_constructor(right) {
-            Some(constructor) => (constructor, conversions),
-            None => {
-                return Err(inconsistent(
-                    "A pushed cast proof needs a cast over an ARRAY constructor on the right",
-                ));
+        QuantifiedElements::PushedCast(conversions) => {
+            match cast_constructor(without_parentheses(right)) {
+                Some(constructor) => (constructor, conversions),
+                None => {
+                    return Err(inconsistent(
+                        "A pushed cast proof needs a cast over an ARRAY constructor on the right",
+                    ));
+                }
             }
-        },
+        }
     };
+    let text = constructor_text(constructor, conversions, depth, context)?;
+    match coercions.array {
+        None => Ok(text),
+        Some(Conversion::Cast(target)) => {
+            Ok(format!("CAST({text} AS {})", type_text(target, context)))
+        }
+        Some(Conversion::Constant(_)) => Err(inconsistent(
+            "Only a literal converts to a constant, and an ARRAY constructor is none",
+        )),
+    }
+}
+
+/// Spells an `ARRAY[...]` constructor with each element under its proved conversion.
+fn constructor_text(
+    constructor: &Array,
+    conversions: &[Option<Conversion<'_>>],
+    depth: usize,
+    context: &RenderContext<'_>,
+) -> Result<String, CanonicalizeError> {
     if conversions.len() != constructor.elem.len() {
-        return Err(inconsistent(
-            "A quantified proof must convert every array element",
+        return Err(CanonicalizeError::Unsupported(
+            "A constructor proof must convert every array element".to_string(),
         ));
     }
     let elements = constructor
@@ -1562,26 +1590,18 @@ fn quantified_array_text(
         .collect::<Result<Vec<_>, _>>()?
         .join(", ");
     let keyword = if constructor.named { "ARRAY" } else { "" };
-    let text = format!("{keyword}[{elements}]");
-    match coercions.array {
-        None => Ok(text),
-        Some(Conversion::Cast(target)) => {
-            Ok(format!("CAST({text} AS {})", type_text(target, context)))
-        }
-        Some(Conversion::Constant(_)) => Err(inconsistent(
-            "Only a literal converts to a constant, and an ARRAY constructor is none",
-        )),
-    }
+    Ok(format!("{keyword}[{elements}]"))
 }
 
-/// Returns the `ARRAY[...]` constructor under a cast, which PostgreSQL pushes into its elements.
-fn pushed_cast_constructor(expr: &Expr) -> Option<&Array> {
+/// Returns the `ARRAY[...]` constructor a cast is written over, which PostgreSQL pushes the cast
+/// into.
+fn cast_constructor(expr: &Expr) -> Option<&Array> {
     let Expr::Cast {
         kind: CastKind::Cast | CastKind::DoubleColon,
         expr,
         data_type: _,
         format: None,
-    } = without_parentheses(expr)
+    } = expr
     else {
         return None;
     };
