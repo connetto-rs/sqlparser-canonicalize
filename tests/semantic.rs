@@ -22,6 +22,7 @@ struct Evidence<'a> {
     quantified: Vec<(&'a Expr, QuantifiedCoercions<'a>)>,
     calls: Vec<(&'a Expr, CallCoercions<'a>)>,
     casts: Vec<(&'a Expr, Option<&'a Expr>)>,
+    constructors: Vec<(&'a Expr, Option<&'a [Option<Conversion<'a>>]>)>,
     identities: Vec<(&'a Expr, bool)>,
     strict: bool,
 }
@@ -38,6 +39,7 @@ impl<'a> Evidence<'a> {
             quantified: Vec::new(),
             calls: Vec::new(),
             casts: Vec::new(),
+            constructors: Vec::new(),
             identities: Vec::new(),
             strict: false,
         }
@@ -198,6 +200,25 @@ impl SemanticContext for Evidence<'_> {
         Ok(None)
     }
 
+    fn constructor_cast(
+        &self,
+        occurrence: &Expr,
+    ) -> Result<Option<&[Option<Conversion<'_>>]>, CanonicalizeError> {
+        if let Some((_, conversions)) = self
+            .constructors
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            return Ok(*conversions);
+        }
+        if self.strict {
+            return Err(CanonicalizeError::Unsupported(
+                "foreign constructor cast occurrence".into(),
+            ));
+        }
+        Ok(None)
+    }
+
     fn identity_cast(&self, occurrence: &Expr) -> Result<bool, CanonicalizeError> {
         if let Some((_, identity)) = self
             .identities
@@ -297,6 +318,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         quantified: Vec::new(),
         calls: vec![(operands(&source).0, CallCoercions { arguments: &[None] })],
         casts: Vec::new(),
+        constructors: Vec::new(),
         identities: Vec::new(),
         strict: true,
     };
@@ -316,6 +338,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         quantified: Vec::new(),
         calls: vec![(operands(&catalog).0, CallCoercions { arguments: &[None] })],
         casts: vec![(operands(&catalog).1, None)],
+        constructors: Vec::new(),
         identities: vec![(operands(&catalog).1, false)],
         strict: true,
     };
@@ -1373,8 +1396,9 @@ fn a_proved_quantified_comparison_nested_in_a_check_keeps_the_deparsed_grouping(
     }
 }
 
-/// A strict context lists no identity answer, so this renders only when a cast PostgreSQL pushes
-/// into an `ARRAY[...]` constructor is never asked of `identity_cast`.
+/// A strict context lists no identity or constructor cast answer, so this renders only when a cast
+/// PostgreSQL pushes into an `ARRAY[...]` constructor is asked of neither `identity_cast` nor
+/// `constructor_cast`.
 #[test]
 fn a_pushed_cast_is_never_asked_as_an_identity() {
     let declared = parse("s = ANY (ARRAY['a', 'b']::text[])");
@@ -1667,6 +1691,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
             CallCoercions { arguments: &[None] },
         )],
         casts: Vec::new(),
+        constructors: Vec::new(),
         identities: Vec::new(),
         strict: true,
     };
@@ -1695,6 +1720,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
             CallCoercions { arguments: &[None] },
         )],
         casts: Vec::new(),
+        constructors: Vec::new(),
         identities: vec![(catalog_cast, false)],
         strict: true,
     };
@@ -2231,4 +2257,164 @@ fn a_dropped_cast_keeps_its_operand_enclosed() {
         ..Evidence::empty(&declared)
     };
     assert_eq!(normalize(&context).unwrap(), "((j IS NULL) = true)");
+}
+
+#[test]
+fn a_cast_over_a_constructor_matches_the_deparse_that_pushes_it() {
+    let uuid = data_type("UUID");
+    let to_uuid = Some(Conversion::Cast(&uuid));
+    let setting = parse("'app.user_id'::text");
+    let constant = parse("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
+    for (declared, elements, deparsed, canonical) in [
+        (
+            "owners @> ARRAY[current_setting('app.user_id', true)]::uuid[]",
+            vec![to_uuid],
+            "(owners @> ARRAY[(current_setting('app.user_id'::text, true))::uuid])",
+            "(owners @> ARRAY[CAST(current_setting(CAST('app.user_id' AS TEXT), true) AS UUID)])",
+        ),
+        (
+            "owners @> CAST((ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', id::text]) AS uuid[])",
+            vec![Some(Conversion::Constant(&constant)), to_uuid],
+            "(owners @> ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, ((id)::text)::uuid])",
+            "(owners @> ARRAY[CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID), CAST(CAST(id AS TEXT) AS UUID)])",
+        ),
+    ] {
+        let declared = parse(declared);
+        let cast = operands(&declared).1;
+        let Expr::Cast { expr: operand, .. } = cast else {
+            panic!("expected a cast")
+        };
+        let mut constructor = operand.as_ref();
+        while let Expr::Nested(inner) = constructor {
+            constructor = inner;
+        }
+        let Expr::Array(constructor) = constructor else {
+            panic!("expected an ARRAY constructor")
+        };
+        let arguments = [Some(Conversion::Constant(&setting)), None];
+        let context = Evidence {
+            constructors: vec![(cast, Some(elements.as_slice()))],
+            calls: vec![(
+                &constructor.elem[0],
+                CallCoercions {
+                    arguments: &arguments,
+                },
+            )],
+            ..Evidence::empty(&declared)
+        };
+        let declared = normalize(&context).unwrap();
+        assert_eq!(declared, canonical);
+        let deparsed = parse(deparsed);
+        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    }
+}
+
+#[test]
+fn a_conversion_of_a_pushed_cast_array_encloses_the_constructor() {
+    let declared = parse("t = ARRAY['a']::varchar[]");
+    let varchar = data_type("VARCHAR");
+    let text_array = data_type("TEXT[]");
+    let elements = [Some(Conversion::Cast(&varchar))];
+    let context = Evidence {
+        operators: vec![(
+            &declared,
+            OperatorCoercions {
+                left: None,
+                right: Some(Conversion::Cast(&text_array)),
+            },
+        )],
+        constructors: vec![(operands(&declared).1, Some(&elements[..]))],
+        ..Evidence::empty(&declared)
+    };
+    let declared = normalize(&context).unwrap();
+    assert_eq!(
+        declared,
+        "(t = CAST(ARRAY[CAST('a' AS CHARACTER VARYING)] AS TEXT[]))"
+    );
+    let deparsed = parse("(t = (ARRAY['a'::character varying])::text[])");
+    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+}
+
+#[test]
+fn a_constructor_cast_outside_a_proved_quantified_comparison_is_pushed() {
+    let declared = parse("s = ANY (ARRAY['a']::text[])");
+    let Expr::AnyOp { right, .. } = &declared else {
+        panic!("expected a quantified comparison")
+    };
+    let text = data_type("TEXT");
+    let elements = [Some(Conversion::Cast(&text))];
+    let context = Evidence {
+        constructors: vec![(right, Some(&elements[..]))],
+        ..Evidence::empty(&declared)
+    };
+    let declared = normalize(&context).unwrap();
+    assert_eq!(declared, "s = ANY(ARRAY[CAST('a' AS TEXT)])");
+    let deparsed = parse("(s = ANY (ARRAY['a'::text]))");
+    assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+}
+
+/// A strict context fails every occurrence it is asked about and lists no answer for, so the
+/// pushed cast renders only when it is never asked of `identity_cast`, and the unpushed one only
+/// when it is asked of `identity_cast` after `constructor_cast`.
+#[test]
+fn only_a_constructor_cast_left_unpushed_is_asked_as_an_identity() {
+    let uuid = data_type("UUID");
+    let elements = [Some(Conversion::Cast(&uuid))];
+    for (pushed, identity, canonical) in [
+        (Some(&elements[..]), None, "(o @> ARRAY[CAST(x AS UUID)])"),
+        (None, Some(false), "(o @> CAST(ARRAY[x] AS UUID[]))"),
+        (None, Some(true), "(o @> ARRAY[x])"),
+    ] {
+        let declared = parse("o @> ARRAY[x]::uuid[]");
+        let (left, cast) = operands(&declared);
+        let Expr::Cast { expr: operand, .. } = cast else {
+            panic!("expected a cast")
+        };
+        let Expr::Array(constructor) = operand.as_ref() else {
+            panic!("expected an ARRAY constructor")
+        };
+        let context = Evidence {
+            columns: vec![
+                (left, reference(&["o"])),
+                (&constructor.elem[0], reference(&["x"])),
+            ],
+            operators: vec![(
+                &declared,
+                OperatorCoercions {
+                    left: None,
+                    right: None,
+                },
+            )],
+            constructors: vec![(cast, pushed)],
+            identities: identity
+                .map(|identity| (cast, identity))
+                .into_iter()
+                .collect(),
+            strict: true,
+            ..Evidence::empty(&declared)
+        };
+        assert_eq!(normalize(&context).unwrap(), canonical);
+    }
+}
+
+#[test]
+fn inconsistent_constructor_cast_proofs_are_refused() {
+    let text = data_type("TEXT");
+    let to_text = Some(Conversion::Cast(&text));
+    let constant = parse("'a'::text");
+    let to_constant = Some(Conversion::Constant(&constant));
+    for (sql, elements) in [
+        ("o @> ARRAY['a', 'b']::text[]", vec![to_text]),
+        ("o @> ARRAY[x]::text[]", vec![to_constant]),
+    ] {
+        let declared = parse(sql);
+        let context = Evidence {
+            constructors: vec![(operands(&declared).1, Some(elements.as_slice()))],
+            ..Evidence::empty(&declared)
+        };
+        assert!(matches!(
+            normalize(&context),
+            Err(CanonicalizeError::Unsupported(_))
+        ));
+    }
 }

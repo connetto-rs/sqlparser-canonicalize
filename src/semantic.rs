@@ -218,9 +218,10 @@ pub trait SemanticContext {
     /// Every conversion is bound by the same proof obligations as
     /// [`operator_coercions`](Self::operator_coercions). `None` keeps the comparison as
     /// written. A cast the right operand is written with is dropped only by
-    /// [`QuantifiedElements::PushedCast`] or [`identity_cast`](Self::identity_cast). A subquery
-    /// membership is then spelled as PostgreSQL stores it, and its proof must convert neither
-    /// the subquery's rows nor an array, as [`QuantifiedElements::Whole`] with no `array`.
+    /// [`QuantifiedElements::PushedCast`], [`constructor_cast`](Self::constructor_cast) or
+    /// [`identity_cast`](Self::identity_cast). A subquery membership is then spelled as
+    /// PostgreSQL stores it, and its proof must convert neither the subquery's rows nor an
+    /// array, as [`QuantifiedElements::Whole`] with no `array`.
     ///
     /// # Errors
     /// Returns an error for a foreign occurrence or unavailable required proof.
@@ -262,10 +263,33 @@ pub trait SemanticContext {
     /// Returns an error for a foreign occurrence or unavailable required proof.
     fn literal_cast(&self, occurrence: &Expr) -> Result<Option<&Expr>, CanonicalizeError>;
 
+    /// Returns the conversions the server pushes into the elements of an `ARRAY[...]` constructor
+    /// under a written cast, asked for every `CAST` or `::` without `FORMAT` over such a
+    /// constructor under any parentheses, except a cast that [`QuantifiedElements::PushedCast`]
+    /// pushes into its constructor.
+    ///
+    /// PostgreSQL pushes such a cast into the constructor wherever it stands, so
+    /// `owners @> ARRAY[x]::uuid[]` is stored as `owners @> ARRAY[x::uuid]`. `Some` holds one
+    /// conversion per element, in element order, each into the cast's element type and type
+    /// modifier, and spells the constructor with each element under its conversion and without
+    /// the cast. The proof must show that the server keeps nothing of the cast over the
+    /// constructor, which rules out a domain whose check the server keeps there. A conversion a
+    /// parent proves for the cast's array as a whole, such as an operator converting `varchar[]`
+    /// to `text[]`, stays the parent's and encloses the spelled constructor. Every conversion is
+    /// bound by the same proof obligations as [`operator_coercions`](Self::operator_coercions).
+    /// `None` leaves the cast to [`identity_cast`](Self::identity_cast).
+    ///
+    /// # Errors
+    /// Returns an error for a foreign occurrence or unavailable required proof.
+    fn constructor_cast(
+        &self,
+        occurrence: &Expr,
+    ) -> Result<Option<&[Option<Conversion<'_>>]>, CanonicalizeError>;
+
     /// Returns whether the server stores the operand of a written cast in place of the cast,
     /// asked for every `CAST` or `::` without `FORMAT` that [`literal_cast`](Self::literal_cast)
-    /// leaves as written, except a cast that [`QuantifiedElements::PushedCast`] pushes into its
-    /// `ARRAY[...]` constructor.
+    /// and [`constructor_cast`](Self::constructor_cast) leave as written, except a cast that
+    /// [`QuantifiedElements::PushedCast`] pushes into its `ARRAY[...]` constructor.
     ///
     /// `true` spells the cast's own operand in its place, still consulting this context for the
     /// operand, so each cast of a chain such as `team_id::text::uuid` is asked on its own. The
