@@ -1646,6 +1646,41 @@ fn subqueries_normalize_their_projection_table_and_filter() {
 }
 
 #[test]
+fn a_call_in_a_subquery_projection_takes_a_star_argument() {
+    assert_canonical(
+        &PostgreSqlDialect {},
+        &[
+            (
+                "(SELECT COUNT(*) FROM paper_shares) > 0",
+                "((SELECT count(*) FROM paper_shares) > 0)",
+            ),
+            (
+                "EXISTS (SELECT 1 FROM s WHERE s.paper_id = papers.id AND (SELECT count(*) FROM s) > 0)",
+                "EXISTS (SELECT 1 FROM s WHERE (((SELECT count(*) FROM s) > 0) AND (papers.id = s.paper_id)))",
+            ),
+            (
+                "x = (SELECT coalesce(count(*), 0) FROM u)",
+                "((SELECT coalesce(count(*), 0) FROM u) = x)",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_star_argument_outside_a_subquery_projection_is_refused() {
+    assert_unsupported(
+        &PostgreSqlDialect {},
+        &[
+            "x IN (SELECT a FROM u WHERE count(*) > 1)",
+            "x = (SELECT (SELECT 1 FROM v WHERE count(*) > 1) FROM u)",
+            "x = (SELECT count(u.*) FROM u)",
+            "x = (SELECT f(*, 1) FROM u)",
+            "x = (SELECT f(a => *) FROM u)",
+        ],
+    );
+}
+
+#[test]
 fn a_subquery_table_alias_is_kept_folded_as_a_qualifier() {
     assert_canonical(
         &PostgreSqlDialect {},
