@@ -1264,6 +1264,73 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     );
 }
 
+/// Returns the `IN` occurrence at the root of `expr` or on the right of its connective.
+fn membership_occurrence(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::BinaryOp { right, .. } => membership_occurrence(right),
+        Expr::Nested(inner) => membership_occurrence(inner),
+        Expr::In { .. } => expr,
+        _ => panic!("expected an IN occurrence"),
+    }
+}
+
+#[test]
+fn proved_subquery_memberships_match_postgresql_deparse() {
+    let text = data_type("TEXT");
+    let to_text = Some(Conversion::Cast(&text));
+    let subject = parse("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid");
+    let to_subject = Some(Conversion::Constant(&subject));
+    for (declared, left, deparsed, canonical) in [
+        (
+            "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' IN (SELECT s FROM u)",
+            to_subject,
+            "('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid IN ( SELECT s FROM u))",
+            "CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) IN (SELECT s FROM u)",
+        ),
+        (
+            "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' NOT IN (SELECT s FROM u)",
+            to_subject,
+            "(NOT ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid IN ( SELECT s FROM u)))",
+            "NOT (CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID) IN (SELECT s FROM u))",
+        ),
+        (
+            "c NOT IN (SELECT t FROM u)",
+            to_text,
+            "(NOT ((c)::text IN ( SELECT t FROM u)))",
+            "NOT (CAST(c AS TEXT) IN (SELECT t FROM u))",
+        ),
+        (
+            "t IN (SELECT c FROM u)",
+            None,
+            "(t IN ( SELECT c FROM u))",
+            "t IN (SELECT c FROM u)",
+        ),
+        (
+            "i > 0 AND c NOT IN (SELECT t FROM u)",
+            to_text,
+            "((i > 0) AND (NOT ((c)::text IN ( SELECT t FROM u))))",
+            "((i > 0) AND (NOT (CAST(c AS TEXT) IN (SELECT t FROM u))))",
+        ),
+    ] {
+        let declared = parse(declared);
+        let context = Evidence {
+            quantified: vec![(
+                membership_occurrence(&declared),
+                QuantifiedCoercions {
+                    left,
+                    elements: QuantifiedElements::Whole,
+                    array: None,
+                },
+            )],
+            ..Evidence::empty(&declared)
+        };
+        let declared = normalize(&context).unwrap();
+        assert_eq!(declared, canonical);
+        let deparsed = parse(deparsed);
+        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    }
+}
+
 #[test]
 fn a_proved_quantified_comparison_nested_in_a_check_keeps_the_deparsed_grouping() {
     let text = data_type("TEXT");
@@ -1390,6 +1457,30 @@ fn inconsistent_quantified_proofs_are_refused() {
                 left: None,
                 elements: QuantifiedElements::Constructor(&[None]),
                 array: Some(Conversion::Constant(&constant)),
+            },
+        ),
+        (
+            "s IN (SELECT t FROM u)",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Whole,
+                array: to_text_array,
+            },
+        ),
+        (
+            "s NOT IN (SELECT t FROM u)",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Constructor(&[to_text]),
+                array: None,
+            },
+        ),
+        (
+            "s IN (SELECT t FROM u)",
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::PushedCast(&[to_text]),
+                array: None,
             },
         ),
     ] {
@@ -1742,6 +1833,7 @@ fn provider_errors_are_not_silently_treated_as_missing_proofs() {
         ("weight > 0", "foreign operator occurrence"),
         ("weight IN (1, 2)", "foreign membership occurrence"),
         ("weight = ANY (ARRAY[1])", "foreign quantified occurrence"),
+        ("weight IN (SELECT 1)", "foreign quantified occurrence"),
         ("current_setting('a', true)", "foreign call occurrence"),
         ("'7'::integer", "foreign cast occurrence"),
         ("weight::text", "foreign identity cast occurrence"),
@@ -2089,6 +2181,14 @@ fn a_proved_identity_cast_matches_the_deparse_that_drops_it() {
             (id, reference(&["id"])),
             (cast_operand(cast), reference(&["members", "team_id"])),
         ],
+        quantified: vec![(
+            &declared,
+            QuantifiedCoercions {
+                left: None,
+                elements: QuantifiedElements::Whole,
+                array: None,
+            },
+        )],
         identities: vec![(cast, true)],
         strict: true,
         ..Evidence::empty(&declared)

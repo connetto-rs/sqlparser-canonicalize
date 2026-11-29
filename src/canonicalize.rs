@@ -488,6 +488,39 @@ fn normalize_expr_inner(
         });
     }
 
+    if let Expr::In {
+        expr: subject,
+        target: InTarget::Subquery(subquery),
+        negated,
+        global: false,
+    } = expr
+        && let Some(evidence) = context.evidence()
+        && let Some(coercions) = evidence.quantified_coercions(expr)?
+    {
+        let QuantifiedCoercions {
+            left,
+            elements: QuantifiedElements::Whole,
+            array: None,
+        } = coercions
+        else {
+            return Err(CanonicalizeError::Unsupported(
+                "A subquery membership yields rows, never an array to convert".to_string(),
+            ));
+        };
+        let subject = coerced_operand_text(subject, left, true, depth, context)?;
+        let subquery = subquery_text(subquery, depth, false, context)?;
+        let text = if *negated {
+            format!("NOT ({subject} IN ({subquery}))")
+        } else {
+            format!("{subject} IN ({subquery})")
+        };
+        return Ok(if tight_parent {
+            format!("({text})")
+        } else {
+            text
+        });
+    }
+
     if let Expr::Like {
         negated,
         any,
