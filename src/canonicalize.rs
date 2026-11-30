@@ -669,8 +669,8 @@ fn normalize_expr_inner(
             unary_operator_text(op)?,
             normalize_expr_inner(expr, depth + 1, true, context)?
         ),
-        Expr::IsNull(operand) => postfix_text(operand, "IS NULL", depth, context)?,
-        Expr::IsNotNull(operand) => postfix_text(operand, "IS NOT NULL", depth, context)?,
+        Expr::IsNull { expr, .. } => postfix_text(expr, "IS NULL", depth, context)?,
+        Expr::IsNotNull { expr, .. } => postfix_text(expr, "IS NOT NULL", depth, context)?,
         Expr::IsTrue(operand) => postfix_text(operand, "IS TRUE", depth, context)?,
         Expr::IsNotTrue(operand) => postfix_text(operand, "IS NOT TRUE", depth, context)?,
         Expr::IsFalse(operand) => postfix_text(operand, "IS FALSE", depth, context)?,
@@ -2352,8 +2352,8 @@ const fn encloses_itself(expr: &Expr) -> bool {
         | Expr::MatchAgainst { .. }
         | Expr::Wildcard(_)
         | Expr::QualifiedWildcard(..) => true,
-        Expr::IsNull(_)
-        | Expr::IsNotNull(_)
+        Expr::IsNull { .. }
+        | Expr::IsNotNull { .. }
         | Expr::IsTrue(_)
         | Expr::IsNotTrue(_)
         | Expr::IsFalse(_)

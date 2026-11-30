@@ -438,6 +438,36 @@ fn test_normalize_is_not_null() {
     assert!(result.contains("IS NOT NULL"));
 }
 
+/// `ISNULL`, `NOTNULL` and SQLite's bare `NOT NULL` test what `IS NULL` and `IS NOT NULL` test,
+/// so each canonicalizes as its infix form does, alone and as an operand.
+#[test]
+fn postfix_null_tests_canonicalize_as_their_infix_form() {
+    let single_keywords = [
+        ("age ISNULL", "age IS NULL"),
+        ("age NOTNULL", "age IS NOT NULL"),
+        ("flag = (age ISNULL)", "flag = (age IS NULL)"),
+        ("flag = (age NOTNULL)", "flag = (age IS NOT NULL)"),
+    ];
+    let sqlite_only = [
+        ("age NOT NULL", "age IS NOT NULL"),
+        ("flag = (age NOT NULL)", "flag = (age IS NOT NULL)"),
+        ("age NOT NULL + 1", "(age IS NOT NULL) + 1"),
+    ];
+    let same_as_infix = |dialect: &dyn Dialect, pairs: &[(&str, &str)]| {
+        for (postfix, infix) in pairs {
+            assert_eq!(
+                canonical_texts(dialect, &[postfix]),
+                canonical_texts(dialect, &[infix]),
+                "{dialect:?} {postfix}"
+            );
+        }
+    };
+    same_as_infix(&PostgreSqlDialect {}, &single_keywords);
+    same_as_infix(&SQLiteDialect {}, &single_keywords);
+    same_as_infix(&SQLiteDialect {}, &sqlite_only);
+    same_as_infix(&DuckDbDialect {}, &[("age NOTNULL", "age IS NOT NULL")]);
+}
+
 #[test]
 fn test_normalize_between() {
     let dialect = PostgreSqlDialect {};
