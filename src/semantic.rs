@@ -109,7 +109,7 @@ pub trait SemanticContext: Context<Error = CanonicalizeError> {
     fn stores_constant(&self, occurrence: &Expr) -> Result<bool, CanonicalizeError>;
 }
 
-pub(crate) struct SchemaFree;
+pub(crate) enum SchemaFree {}
 
 impl Context for SchemaFree {
     type Reference = core::convert::Infallible;
@@ -125,14 +125,14 @@ impl Context for SchemaFree {
         _: &Expr,
     ) -> Result<Option<sqlparser_expr_eval::Resolved<Self::Reference, Self::Type>>, Self::Error>
     {
-        Ok(None)
+        match *self {}
     }
 
     fn callees(
         &mut self,
         _: &sqlparser::ast::Function,
     ) -> Result<alloc::vec::Vec<sqlparser_expr_eval::Callee<Self::Type>>, Self::Error> {
-        Ok(alloc::vec::Vec::new())
+        match *self {}
     }
 }
 
@@ -141,21 +141,21 @@ impl SemanticContext for SchemaFree {
         &self,
         _: &Self::Operator,
     ) -> Result<Option<Cow<'_, sqlparser::ast::BinaryOperator>>, CanonicalizeError> {
-        Ok(None)
+        match *self {}
     }
 
     fn column_reference(&self, _: &Expr) -> Result<Option<&[Ident]>, CanonicalizeError> {
-        Ok(None)
+        match *self {}
     }
 
     fn type_spelling(
         &self,
         _: &sqlparser_expr_eval::Type<Self::Type>,
     ) -> Result<Option<Cow<'_, DataType>>, CanonicalizeError> {
-        Ok(None)
+        match *self {}
     }
 
     fn stores_constant(&self, _: &Expr) -> Result<bool, CanonicalizeError> {
-        Ok(false)
+        match *self {}
     }
 }

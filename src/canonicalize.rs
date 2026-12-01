@@ -9,10 +9,9 @@ use core::hash::{Hash, Hasher};
 use sqlparser_expr_eval::CallResolution;
 use sqlparser_expr_eval::{
     CastDescription, CastFunctionArity, ChainReadings, Coercion, CoercionStep, CommonTypeKind,
-    Context, Evaluation, EvaluationSettings, Guarantees, MembershipCoercions, MembershipElement,
+    Evaluation, EvaluationSettings, Guarantees, MembershipCoercions, MembershipElement,
     OccurrenceFacts, OperatorCoercions, Outcomes, PatternCoercions, PostgreSqlOptions,
-    QuantifiedCoercions, QuantifiedElements, Type, Volatility, coerce, evaluate,
-    evaluate_with_facts,
+    QuantifiedCoercions, QuantifiedElements, Type, Volatility, coerce, evaluate_with_facts,
 };
 
 use seahash::SeaHasher;
@@ -45,7 +44,11 @@ macro_rules! spelled {
 
 enum Rendering<'a, C: SemanticContext> {
     SchemaFree,
-    Semantic(Option<&'a RefCell<&'a mut C>>),
+    Replay,
+    Semantic {
+        evidence: &'a RefCell<&'a mut C>,
+        facts: Option<&'a OccurrenceFacts<'a, C::Type, C::Cast>>,
+    },
 }
 
 impl<C: SemanticContext> Copy for Rendering<'_, C> {}
@@ -56,6 +59,11 @@ impl<C: SemanticContext> Clone for Rendering<'_, C> {
     }
 }
 
+struct SemanticFacts<'a, C: SemanticContext> {
+    facts: &'a OccurrenceFacts<'a, C::Type, C::Cast>,
+    evidence: &'a RefCell<&'a mut C>,
+}
+
 struct RenderContext<'a, C: SemanticContext> {
     canonicalizer: &'a Canonicalizer<'a>,
     rendering: Rendering<'a, C>,
@@ -63,19 +71,32 @@ struct RenderContext<'a, C: SemanticContext> {
     /// Whether the expression sits in a subquery's projection, the one place a call may take the
     /// `*` argument of an aggregate such as `count(*)`.
     in_projection: bool,
-    facts: Option<&'a OccurrenceFacts<'a, C::Type, C::Cast>>,
 }
 
 impl<'a, C: SemanticContext> RenderContext<'a, C> {
     const fn is_semantic(&self) -> bool {
-        matches!(self.rendering, Rendering::Semantic(_))
+        !matches!(self.rendering, Rendering::SchemaFree)
     }
 
     fn evidence(&self) -> Option<RefMut<'_, &'a mut C>> {
         match self.rendering {
-            Rendering::Semantic(evidence) => evidence.map(RefCell::borrow_mut),
-            Rendering::SchemaFree => None,
+            Rendering::Semantic { evidence, .. } => Some(evidence.borrow_mut()),
+            Rendering::SchemaFree | Rendering::Replay => None,
         }
+    }
+
+    fn semantic_facts(&self) -> Option<SemanticFacts<'a, C>> {
+        match self.rendering {
+            Rendering::Semantic {
+                evidence,
+                facts: Some(facts),
+            } => Some(SemanticFacts { facts, evidence }),
+            _ => None,
+        }
+    }
+
+    fn facts(&self) -> Option<&'a OccurrenceFacts<'a, C::Type, C::Cast>> {
+        self.semantic_facts().map(|semantic| semantic.facts)
     }
 }
 
@@ -90,7 +111,6 @@ impl<'a> Canonicalizer<'a> {
             rendering: Rendering::SchemaFree,
             in_projection: false,
             site: Site::Filter,
-            facts: None,
         };
         let canonical = normalize_sql_inner(sql, &context)?;
         confirm_reads_back_as_itself(canonical, &context)
@@ -110,7 +130,6 @@ impl<'a> Canonicalizer<'a> {
             rendering: Rendering::SchemaFree,
             in_projection: false,
             site: Site::Filter,
-            facts: None,
         };
         let canonical = normalize_where_clause_inner(where_expr, &context)?;
         confirm_reads_back_as_itself(canonical, &context)
@@ -184,24 +203,33 @@ impl<'a> Canonicalizer<'a> {
         let evidence = RefCell::new(evidence);
         let context = RenderContext {
             canonicalizer: self,
-            rendering: Rendering::Semantic(Some(&evidence)),
+            rendering: Rendering::Semantic {
+                evidence: &evidence,
+                facts: occurrences
+                    .as_ref()
+                    .or_else(|| facts.as_ref().map(|facts| facts.occurrences())),
+            },
             in_projection: false,
             site,
-            facts: occurrences
-                .as_ref()
-                .or_else(|| facts.as_ref().map(|facts| facts.occurrences())),
         };
         let canonical = if let Some(readings) = readings
             && let Expr::BinaryOp { op, .. } = expression
+            && let Some(semantic) = context.semantic_facts()
         {
-            semantic_chain(expression, op, 0, false, &context, Some(readings))?
-                .ok_or_else(|| refused("a chain without its collected facts"))?
+            semantic_chain(
+                expression,
+                op,
+                0,
+                false,
+                &context,
+                Some(readings),
+                &semantic,
+            )?
         } else {
             normalize_expr_inner(expression, 0, false, &context)?
         };
         let replay = RenderContext {
-            rendering: Rendering::Semantic(None),
-            facts: None,
+            rendering: Rendering::Replay,
             ..context
         };
         let text = confirm_reads_back_as_itself(canonical, &replay)?;
@@ -529,10 +557,9 @@ fn render_residual<C: SemanticContext>(
     depth: usize,
     tight_parent: bool,
     context: &RenderContext<'_, C>,
-) -> Result<Option<String>, CanonicalizeError> {
-    let Some(mut evidence) = context.evidence() else {
-        return Ok(None);
-    };
+    evidence: &RefCell<&mut C>,
+) -> Result<String, CanonicalizeError> {
+    let mut evidence = evidence.borrow_mut();
     let residual_facts = if context.canonicalizer.type_keywords_are_synonyms {
         evaluate_with_facts(
             residual,
@@ -555,12 +582,14 @@ fn render_residual<C: SemanticContext>(
     let residual_evidence = RefCell::new(&mut **evidence);
     let residual_context = RenderContext {
         canonicalizer: context.canonicalizer,
-        rendering: Rendering::Semantic(Some(&residual_evidence)),
+        rendering: Rendering::Semantic {
+            evidence: &residual_evidence,
+            facts: Some(residual_facts.occurrences()),
+        },
         in_projection: context.in_projection,
         site: context.site,
-        facts: Some(residual_facts.occurrences()),
     };
-    normalize_expr_inner(residual, depth, tight_parent, &residual_context).map(Some)
+    normalize_expr_inner(residual, depth, tight_parent, &residual_context)
 }
 
 fn builtin_comparison<C: SemanticContext>(
@@ -589,11 +618,9 @@ fn builtin_comparison<C: SemanticContext>(
 
 fn closed_range<C: SemanticContext>(
     children: &[&Expr],
-    context: &RenderContext<'_, C>,
+    semantic: &SemanticFacts<'_, C>,
 ) -> Result<Option<Expr>, CanonicalizeError> {
-    let Some(facts) = context.facts else {
-        return Ok(None);
-    };
+    let facts = semantic.facts;
     for (first_index, first) in children.iter().enumerate() {
         let Expr::BinaryOp {
             left: subject,
@@ -606,10 +633,7 @@ fn closed_range<C: SemanticContext>(
         if !matches!(first_operator, BinaryOperator::GtEq | BinaryOperator::LtEq) {
             continue;
         }
-        let Some(subject_facts) = facts.get(subject) else {
-            continue;
-        };
-        let Some(bound_facts) = facts.get(bound) else {
+        let Some((subject_facts, bound_facts)) = facts.get(subject).zip(facts.get(bound)) else {
             continue;
         };
         if !matches!(subject_facts.base().ty(), Some(Type::Builtin(_)))
@@ -642,9 +666,7 @@ fn closed_range<C: SemanticContext>(
             {
                 continue;
             }
-            let Some(mut evidence) = context.evidence() else {
-                return Ok(None);
-            };
+            let mut evidence = semantic.evidence.borrow_mut();
             if !builtin_comparison(
                 first,
                 first_operator,
@@ -671,7 +693,7 @@ fn closed_range<C: SemanticContext>(
             )? {
                 continue;
             }
-            let mut retained = children[..first_index]
+            let retained = children[..first_index]
                 .iter()
                 .map(|child| (*child).clone())
                 .chain(core::iter::once(equality))
@@ -682,43 +704,38 @@ fn closed_range<C: SemanticContext>(
                         .filter(|(index, _)| index + first_index + 1 != second_index)
                         .map(|(_, child)| (*child).clone()),
                 );
-            let Some(first) = retained.next() else {
-                return Ok(None);
-            };
-            return Ok(Some(retained.fold(first, |left, right| Expr::BinaryOp {
+            return Ok(retained.reduce(|left, right| Expr::BinaryOp {
                 left: Box::new(left),
                 op: BinaryOperator::And,
                 right: Box::new(right),
-            })));
+            }));
         }
     }
     Ok(None)
 }
 
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn write_chain_grouping<'text>(
+fn write_chain_grouping(
     expression: &Expr,
     operator: &BinaryOperator,
     separator: &str,
-    children: &mut impl Iterator<Item = &'text str>,
+    children: &[(&Expr, String)],
     output: &mut String,
-) -> Result<(), CanonicalizeError> {
+) -> usize {
     if let Expr::BinaryOp { left, op, right } = without_parentheses(expression)
         && op == operator
     {
         output.push('(');
-        write_chain_grouping(left, operator, separator, children, output)?;
+        let consumed = write_chain_grouping(left, operator, separator, children, output);
         output.push_str(separator);
-        write_chain_grouping(right, operator, separator, children, output)?;
+        let remaining =
+            write_chain_grouping(right, operator, separator, &children[consumed..], output);
         output.push(')');
+        consumed + remaining
     } else {
-        output.push_str(
-            children
-                .next()
-                .ok_or_else(|| refused("missing chain operand"))?,
-        );
+        output.push_str(&children[0].1);
+        1
     }
-    Ok(())
 }
 
 fn semantic_settings() -> EvaluationSettings {
@@ -747,15 +764,14 @@ fn semantic_chain<'expression, C: SemanticContext>(
     tight_parent: bool,
     context: &RenderContext<'_, C>,
     supplied_readings: Option<ChainReadings<'expression, C::Reference, C::Type>>,
-) -> Result<Option<String>, CanonicalizeError> {
-    let Some(facts) = context.facts else {
-        return Ok(None);
-    };
+    semantic: &SemanticFacts<'_, C>,
+) -> Result<String, CanonicalizeError> {
+    let facts = semantic.facts;
     let children = collect_flat_children(expression, operator);
     if *operator == BinaryOperator::And
-        && let Some(residual) = closed_range(&children, context)?
+        && let Some(residual) = closed_range(&children, semantic)?
     {
-        return render_residual(&residual, depth, tight_parent, context);
+        return render_residual(&residual, depth, tight_parent, context, semantic.evidence);
     }
     let mut retained: Vec<(&Expr, String)> = Vec::with_capacity(children.len());
     let mut deduplicated = false;
@@ -771,10 +787,7 @@ fn semantic_chain<'expression, C: SemanticContext>(
         }
     }
     if retained.len() == 1 {
-        return retained
-            .pop()
-            .map(|(child, _)| normalize_expr_inner(child, depth, tight_parent, context))
-            .transpose();
+        return normalize_expr_inner(retained[0].0, depth, tight_parent, context);
     }
     let conjunction = *operator == BinaryOperator::And;
     let peer_outcomes = match (conjunction, context.site) {
@@ -797,9 +810,7 @@ fn semantic_chain<'expression, C: SemanticContext>(
     if deduplicated {
         readings.retain(&occurrences);
     }
-    let Some(mut evidence) = context.evidence() else {
-        return Ok(None);
-    };
+    let mut evidence = semantic.evidence.borrow_mut();
     let mut changed = deduplicated;
     while retained.len() > 1 {
         let mut candidate = None;
@@ -820,19 +831,17 @@ fn semantic_chain<'expression, C: SemanticContext>(
             } else {
                 readings.read(child, peer_outcomes, &AnsiDialect {}, &(), &mut **evidence)?
             };
-            let Some(reading) = reading else {
-                continue;
-            };
-            let outcomes = reading.outcomes();
-            if outcomes.is_empty() || reading.may_raise() {
-                continue;
-            }
-            let implied = match (conjunction, context.site) {
-                (true, Site::Check) => !outcomes.falsity,
-                (false, Site::Filter) => !outcomes.truth,
-                (true, _) => outcomes == Outcomes::TRUE,
-                (false, _) => outcomes == Outcomes::FALSE,
-            };
+            let implied = reading.is_some_and(|reading| {
+                let outcomes = reading.outcomes();
+                !outcomes.is_empty()
+                    && !reading.may_raise()
+                    && match (conjunction, context.site) {
+                        (true, Site::Check) => !outcomes.falsity,
+                        (false, Site::Filter) => !outcomes.truth,
+                        (true, _) => outcomes == Outcomes::TRUE,
+                        (false, _) => outcomes == Outcomes::FALSE,
+                    }
+            });
             if implied {
                 candidate = Some(index);
                 break;
@@ -848,10 +857,7 @@ fn semantic_chain<'expression, C: SemanticContext>(
     }
     if retained.len() == 1 {
         drop(evidence);
-        return retained
-            .pop()
-            .map(|(child, _)| normalize_expr_inner(child, depth, tight_parent, context))
-            .transpose();
+        return normalize_expr_inner(retained[0].0, depth, tight_parent, context);
     }
     if (changed || deferred_root)
         && retained.iter().all(|(child, _)| {
@@ -894,13 +900,13 @@ fn semantic_chain<'expression, C: SemanticContext>(
                 .is_none_or(|node| node.volatility() != Volatility::Volatile)
         {
             if let Some(text) = boolean_outcome_text(value.outcomes(), context.site) {
-                return Ok(Some(text.to_string()));
+                return Ok(text.to_string());
             }
             if value.outcomes() == Outcomes::NULL
                 && let Some(text) =
                     evaluated_constant_text(value, &**evidence, depth, ShowType::IfNeeded, context)?
             {
-                return Ok(Some(text));
+                return Ok(text);
             }
         }
     }
@@ -910,14 +916,8 @@ fn semantic_chain<'expression, C: SemanticContext>(
         + (separator.len() + 2) * (retained.len() - 1);
     let mut text = String::with_capacity(length);
     if !changed {
-        write_chain_grouping(
-            expression,
-            operator,
-            separator,
-            &mut retained.iter().map(|(_, text)| text.as_str()),
-            &mut text,
-        )?;
-        return Ok(Some(text));
+        write_chain_grouping(expression, operator, separator, &retained, &mut text);
+        return Ok(text);
     }
     for _ in 1..retained.len() {
         text.push('(');
@@ -931,7 +931,7 @@ fn semantic_chain<'expression, C: SemanticContext>(
             text.push(')');
         }
     }
-    Ok(Some(text))
+    Ok(text)
 }
 
 fn boolean_rewrite<C: SemanticContext>(
@@ -940,15 +940,25 @@ fn boolean_rewrite<C: SemanticContext>(
     tight_parent: bool,
     context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
-    let Some(facts) = context.facts else {
+    let Some(semantic) = context.semantic_facts() else {
         return Ok(None);
     };
+    let facts = semantic.facts;
     if let Expr::BinaryOp {
         op: operator @ (BinaryOperator::And | BinaryOperator::Or),
         ..
     } = expression
     {
-        return semantic_chain(expression, operator, depth, tight_parent, context, None);
+        return semantic_chain(
+            expression,
+            operator,
+            depth,
+            tight_parent,
+            context,
+            None,
+            &semantic,
+        )
+        .map(Some);
     }
     if let Expr::UnaryOp {
         op: UnaryOperator::Not,
@@ -956,7 +966,8 @@ fn boolean_rewrite<C: SemanticContext>(
     } = expression
         && let comparison @ Expr::BinaryOp { left, right, .. } = without_parentheses(expr)
     {
-        let resolution = if let Some(mut evidence) = context.evidence() {
+        let resolution = {
+            let mut evidence = semantic.evidence.borrow_mut();
             if let Some(coercions) = evidence.operator_coercions(comparison)?
                 && let Some(description) = evidence.operator(&coercions.operator)?
                 && let Some(negator) = description.negator
@@ -966,8 +977,6 @@ fn boolean_rewrite<C: SemanticContext>(
             } else {
                 None
             }
-        } else {
-            None
         };
         if let Some((coercions, operator)) = resolution {
             let operands = RenderContext {
@@ -1008,9 +1017,7 @@ fn boolean_rewrite<C: SemanticContext>(
             {
                 return Ok(None);
             }
-            let Some(mut evidence) = context.evidence() else {
-                return Ok(None);
-            };
+            let mut evidence = semantic.evidence.borrow_mut();
             let Some(resolution) =
                 evidence.common_type(CommonTypeKind::Coalesce, &[operand, fallback])?
             else {
@@ -1058,9 +1065,7 @@ fn boolean_rewrite<C: SemanticContext>(
             if replacement.is_none() {
                 return Ok(None);
             }
-            let Some(mut evidence) = context.evidence() else {
-                return Ok(None);
-            };
+            let mut evidence = semantic.evidence.borrow_mut();
             let Some(coercions) = evidence.operator_coercions(expression)? else {
                 return Ok(None);
             };
@@ -1115,15 +1120,14 @@ fn with_expression_facts<C: SemanticContext, Output>(
     context: &RenderContext<'_, C>,
     render: impl FnOnce(&RenderContext<'_, C>) -> Result<Output, CanonicalizeError>,
 ) -> Result<Output, CanonicalizeError> {
-    let Some(facts) = context.facts else {
+    let Some(semantic) = context.semantic_facts() else {
         return render(context);
     };
+    let facts = semantic.facts;
     if facts.get(expression).is_some() || core::ptr::eq(facts.expression(), expression) {
         return render(context);
     }
-    let Some(mut evidence) = context.evidence() else {
-        return render(context);
-    };
+    let mut evidence = semantic.evidence.borrow_mut();
     let facts = if context.canonicalizer.type_keywords_are_synonyms {
         evaluate_with_facts(
             expression,
@@ -1146,10 +1150,12 @@ fn with_expression_facts<C: SemanticContext, Output>(
     let scoped_evidence = RefCell::new(&mut **evidence);
     render(&RenderContext {
         canonicalizer: context.canonicalizer,
-        rendering: Rendering::Semantic(Some(&scoped_evidence)),
+        rendering: Rendering::Semantic {
+            evidence: &scoped_evidence,
+            facts: Some(facts.occurrences()),
+        },
         in_projection: context.in_projection,
         site: context.site,
-        facts: Some(facts.occurrences()),
     })
 }
 
@@ -1197,7 +1203,7 @@ fn normalize_expr_evaluated<C: SemanticContext>(
             return Ok(text);
         }
     }
-    if let Some(node) = context.facts.and_then(|facts| facts.get(expr))
+    if let Some(node) = context.facts().and_then(|facts| facts.get(expr))
         && !node.base().may_raise()
         && node.volatility() != Volatility::Volatile
     {
@@ -1230,7 +1236,7 @@ fn normalize_expr_evaluated<C: SemanticContext>(
         }
     }
     if let Expr::Array(constructor) = expr
-        && let Some(conversions) = context.facts.and_then(|facts| facts.pushed_cast(expr))
+        && let Some(conversions) = context.facts().and_then(|facts| facts.pushed_cast(expr))
     {
         return array_constructor_text(
             constructor
@@ -1269,7 +1275,7 @@ fn normalize_expr_evaluated<C: SemanticContext>(
         ..
     } = expr
         && context
-            .facts
+            .facts()
             .and_then(|facts| facts.get(expr))
             .is_some_and(|node| node.identity_cast())
     {
@@ -1280,7 +1286,6 @@ fn normalize_expr_evaluated<C: SemanticContext>(
         canonicalizer: context.canonicalizer,
         rendering: context.rendering,
         in_projection: context.in_projection,
-        facts: context.facts,
         site: match expr {
             Expr::Nested(_)
             | Expr::BinaryOp {
@@ -1960,7 +1965,7 @@ fn normalize_expr_evaluated<C: SemanticContext>(
             }
             // `ELSE NULL` is what a missing `ELSE` yields.
             if let Some(result) = else_result.as_deref()
-                && !literal_is(result, &Value::Null, context)?
+                && !literal_is(result, KnownLiteral::Null)
             {
                 text.push_str(" ELSE ");
                 text.push_str(
@@ -2106,7 +2111,7 @@ fn coerced_operand_evaluated_text<C: SemanticContext>(
         ..
     } = operand
         && let Some(constructor) = cast_constructor(operand)
-        && let Some(facts) = context.facts
+        && let Some(facts) = context.facts()
         && !steps.is_empty()
         && let Some(node) = facts.get(operand)
         && node.identity_cast()
@@ -2131,7 +2136,7 @@ fn coerced_operand_evaluated_text<C: SemanticContext>(
     } else if let Some(mut evidence) = context.evidence()
         && (is_literal(operand, context)
             || context
-                .facts
+                .facts()
                 .and_then(|facts| facts.get(operand))
                 .is_some_and(|node| node.volatility() == Volatility::Immutable)
             || (is_literal_cast(operand, context) && evidence.stores_constant(operand)?))
@@ -2275,7 +2280,7 @@ fn evaluate_operand<C: SemanticContext>(
     context: &RenderContext<'_, C>,
 ) -> Result<Evaluation<C::Type>, CanonicalizeError> {
     Ok(context
-        .facts
+        .facts()
         .and_then(|facts| facts.get(operand))
         .map_or_else(|| Evaluation::unknown(None), |facts| facts.base().clone()))
 }
@@ -2573,7 +2578,7 @@ fn array_constructor_text<'expression, C: SemanticContext + 'expression>(
                     .map(|conversion| &conversion.target)
                     .or_else(|| {
                         context
-                            .facts
+                            .facts()
                             .and_then(|facts| facts.get(expression))
                             .and_then(|node| node.base().ty())
                     })
@@ -2644,7 +2649,7 @@ fn array_constructor_text<'expression, C: SemanticContext + 'expression>(
                 }
             }
             let value = if array_values.is_some()
-                && let Some(node) = context.facts.and_then(|facts| facts.get(element))
+                && let Some(node) = context.facts().and_then(|facts| facts.get(element))
                 && node.volatility() == Volatility::Immutable
                 && (!has_explicit_collation(element)
                     || matches!(
@@ -2982,9 +2987,17 @@ fn quantified_text<C: SemanticContext>(
                 ..
             })
             | Some(QuantifiedCoercions::Row(_)) => argument_text(right, depth, context)?,
-            Some(coercions) => format!(
+            Some(QuantifiedCoercions::Scalar {
+                elements, array, ..
+            }) => format!(
                 "({})",
-                spelled!(quantified_array_text(right, coercions, depth, context))
+                spelled!(quantified_array_text(
+                    right,
+                    elements,
+                    array.as_ref(),
+                    depth,
+                    context
+                ))
             ),
         };
         Ok::<_, CanonicalizeError>(Some(format!("{left} {operator} {quantifier}{right}")))
@@ -3088,19 +3101,12 @@ fn row_fields(expr: &Expr) -> Option<Vec<&Expr>> {
 /// converted as proved.
 fn quantified_array_text<C: SemanticContext>(
     right: &Expr,
-    coercions: &QuantifiedCoercions<C::Operator, C::Cast, C::Type>,
+    element_conversions: &QuantifiedElements<C::Cast, C::Type>,
+    array: Option<&Coercion<C::Cast, C::Type>>,
     depth: usize,
     context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let inconsistent = |reason: &str| CanonicalizeError::Unsupported(reason.to_string());
-    let QuantifiedCoercions::Scalar {
-        elements: element_conversions,
-        array,
-        ..
-    } = coercions
-    else {
-        return Err(refused("a row proof for an array operand"));
-    };
     let (constructor, conversions) = match element_conversions {
         QuantifiedElements::Whole => {
             if matches!(without_parentheses(right), Expr::Subquery(_)) {
@@ -3108,7 +3114,7 @@ fn quantified_array_text<C: SemanticContext>(
                     "A quantified subquery yields rows, never an array to convert",
                 ));
             }
-            return coerced_operand_text(right, array.as_ref(), false, false, depth, context);
+            return coerced_operand_text(right, array, false, false, depth, context);
         }
         QuantifiedElements::Constructor(conversions) => match without_parentheses(right) {
             Expr::Array(constructor) => (constructor, conversions),
@@ -3139,7 +3145,7 @@ fn quantified_array_text<C: SemanticContext>(
             .elem
             .iter()
             .zip(conversions.iter().map(Option::as_ref)),
-        array.as_ref(),
+        array,
         matches!(element_conversions, QuantifiedElements::PushedCast(_)),
         constructor.named,
         depth + 1,
@@ -3238,9 +3244,25 @@ fn postgres_keyword_type(data_type: &DataType) -> Option<String> {
         | DataType::Decimal(_)
         | DataType::Dec(_)
         | DataType::Float(_)
-        | DataType::Timestamp(_, _)
-        | DataType::Time(_, _)
         | DataType::Bit(None) => {}
+        DataType::Timestamp(precision, timezone) | DataType::Time(precision, timezone) => {
+            let builtin = sqlparser_expr_eval::builtin_type(data_type)?;
+            let precision = precision.map(|_| builtin.typmod());
+            let timezone = match timezone {
+                TimezoneInfo::None => TimezoneInfo::WithoutTimeZone,
+                timezone => *timezone,
+            };
+            let name = if matches!(data_type, DataType::Timestamp(_, _)) {
+                "TIMESTAMP"
+            } else {
+                "TIME"
+            };
+            return Some(match (precision, timezone) {
+                (Some(precision), TimezoneInfo::Tz) => format!("{name}TZ({precision})"),
+                (Some(precision), timezone) => format!("{name}({precision}){timezone}"),
+                (None, timezone) => format!("{name}{timezone}"),
+            });
+        }
         _ => return None,
     }
     Some(match sqlparser_expr_eval::builtin_type(data_type)? {
@@ -3262,28 +3284,6 @@ fn postgres_keyword_type(data_type: &DataType) -> Option<String> {
         },
         BuiltinType::Real => "REAL".to_string(),
         BuiltinType::DoublePrecision => "DOUBLE PRECISION".to_string(),
-        BuiltinType::Timestamp(precision)
-        | BuiltinType::TimestampTz(precision)
-        | BuiltinType::Time(precision)
-        | BuiltinType::TimeTz(precision) => {
-            let (DataType::Timestamp(_, timezone) | DataType::Time(_, timezone)) = data_type else {
-                return None;
-            };
-            let timezone = match timezone {
-                TimezoneInfo::None => TimezoneInfo::WithoutTimeZone,
-                timezone => *timezone,
-            };
-            let name = if matches!(data_type, DataType::Timestamp(_, _)) {
-                "TIMESTAMP"
-            } else {
-                "TIME"
-            };
-            match (precision, timezone) {
-                (Some(precision), TimezoneInfo::Tz) => format!("{name}TZ({precision})"),
-                (Some(precision), timezone) => format!("{name}({precision}){timezone}"),
-                (None, timezone) => format!("{name}{timezone}"),
-            }
-        }
         builtin @ BuiltinType::Bit(_) => format!("BIT({})", builtin.typmod()),
         _ => return None,
     })
@@ -3504,8 +3504,7 @@ fn subquery_text<C: SemanticContext>(
     };
     // `WHERE TRUE` keeps every row, as a missing `WHERE` does, where `TRUE` is reserved.
     if let Some(filter) = select.selection.as_ref()
-        && !(context.canonicalizer.true_is_reserved
-            && literal_is(filter, &Value::Boolean(true), context)?)
+        && !(context.canonicalizer.true_is_reserved && literal_is(filter, KnownLiteral::True))
     {
         text.push_str(" WHERE ");
         text.push_str(&normalize_expr_inner(
@@ -3926,43 +3925,17 @@ fn is_literal<C: SemanticContext>(mut expr: &Expr, context: &RenderContext<'_, C
     }
 }
 
-fn literal_is<C: SemanticContext>(
-    expression: &Expr,
-    expected: &Value,
-    context: &RenderContext<'_, C>,
-) -> Result<bool, CanonicalizeError> {
-    if !matches!(without_parentheses(expression), Expr::Value(value) if &value.value == expected) {
-        return Ok(false);
-    }
-    if let Some(facts) = context.facts {
-        return Ok(facts.get(expression).is_some_and(|facts| match expected {
-            Value::Null => facts.base().is_always_null(),
-            Value::Boolean(true) => facts.base().constant() == Some(&PgValue::Boolean(true)),
-            _ => false,
-        }));
-    }
-    evaluated_literal_is(expression, expected, &mut SchemaFree)
+enum KnownLiteral {
+    Null,
+    True,
 }
 
-fn evaluated_literal_is<C: Context<Error = CanonicalizeError>>(
-    expression: &Expr,
-    expected: &Value,
-    context: &mut C,
-) -> Result<bool, CanonicalizeError> {
-    let evaluation = evaluate(
-        expression,
-        &AnsiDialect {},
-        &(),
-        context,
-        &Guarantees::new(),
-    )?;
-    Ok(match expected {
-        Value::Null => evaluation.is_always_null(),
-        Value::Boolean(true) => {
-            evaluation.constant() == Some(&sql_values::postgres::PgValue::Boolean(true))
-        }
-        _ => false,
-    })
+fn literal_is(expression: &Expr, expected: KnownLiteral) -> bool {
+    let value = match expected {
+        KnownLiteral::Null => Value::Null,
+        KnownLiteral::True => Value::Boolean(true),
+    };
+    matches!(without_parentheses(expression), Expr::Value(literal) if literal.value == value)
 }
 
 /// Spells an object name that names a column, refusing a part computed by a function.
