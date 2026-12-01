@@ -1568,10 +1568,9 @@ fn row_fields(expr: &Expr) -> Option<Vec<&Expr>> {
     match without_parentheses(expr) {
         Expr::Tuple(fields) => Some(fields.iter().collect()),
         Expr::Function(function) if is_plain_call(function) => {
-            let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice() else {
-                return None;
-            };
-            let FunctionArguments::List(list) = &function.args else {
+            let ([ObjectNamePart::Identifier(name)], FunctionArguments::List(list)) =
+                (function.name.0.as_slice(), &function.args)
+            else {
                 return None;
             };
             if name.quote_style.is_some()

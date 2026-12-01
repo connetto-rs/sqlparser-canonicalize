@@ -1677,6 +1677,17 @@ fn inconsistent_quantified_proofs_are_refused() {
             "ROW() IN (SELECT t FROM u)",
             subquery_proof(QuantifiedOperand::Row(&[])),
         ),
+        (
+            "ROW(x => s, i) IN (SELECT t, i FROM u)",
+            subquery_proof(QuantifiedOperand::Row(&[to_text, None])),
+        ),
+        (
+            "(s, i) IN (SELECT t, i FROM u)",
+            subquery_proof(QuantifiedOperand::Row(&[
+                None,
+                Some(Conversion::Constant(&constant)),
+            ])),
+        ),
     ] {
         let root = parse(sql);
         let context = Evidence {
