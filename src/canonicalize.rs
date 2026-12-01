@@ -10,9 +10,9 @@ use sqlparser::ast::{
     AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CastKind, CeilFloorKind, CharacterLength,
     DataType, DateTimeField, Distinct, ExactNumberInfo, Expr, ExtractSyntax, Function, FunctionArg,
     FunctionArgExpr, FunctionArgOperator, FunctionArguments, GroupByExpr, Ident, InTarget,
-    Interval, LimitClause, ObjectName, Query, Select, SelectItem, SelectModifiers, SetExpr,
-    Statement, Subscript, TableAlias, TableFactor, TableInheritance, TimezoneInfo, UnaryOperator,
-    Value,
+    Interval, LimitClause, ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectModifiers,
+    SetExpr, Statement, Subscript, TableAlias, TableFactor, TableInheritance, TimezoneInfo,
+    UnaryOperator, Value,
 };
 use sqlparser::dialect::{AnsiDialect, Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::keywords::ALL_KEYWORDS;
@@ -21,7 +21,7 @@ use sqlparser::tokenizer::Token;
 
 use crate::{
     CanonicalizeError, Conversion, MembershipCoercions, MembershipElement, OperatorCoercions,
-    PatternCoercions, QuantifiedCoercions, QuantifiedElements, SemanticContext,
+    PatternCoercions, QuantifiedCoercions, QuantifiedElements, QuantifiedOperand, SemanticContext,
 };
 
 const MAX_EXPR_DEPTH: usize = 128;
@@ -514,7 +514,7 @@ fn normalize_expr_inner(
                 "A subquery membership yields rows, never an array to convert".to_string(),
             ));
         };
-        let subject = coerced_operand_text(subject, left, true, depth, context)?;
+        let subject = tested_operand_text(subject, left, true, depth, context)?;
         let subquery = subquery_text(subquery, depth, false, context)?;
         let text = if *negated {
             format!("NOT ({subject} IN ({subquery}))")
@@ -1496,10 +1496,10 @@ fn quantified_text(
         .map(|evidence| evidence.quantified_coercions(occurrence))
         .transpose()?
         .flatten();
-    let left = coerced_operand_text(
+    let left = tested_operand_text(
         left,
-        coercions.and_then(|coercions| coercions.left),
-        true,
+        coercions.map_or(QuantifiedOperand::Value(None), |coercions| coercions.left),
+        matches!(without_parentheses(right), Expr::Subquery(_)),
         depth,
         context,
     )?;
@@ -1517,6 +1517,80 @@ fn quantified_text(
         ),
     };
     Ok(format!("{left} {operator} {quantifier}{right}"))
+}
+
+/// Spells the tested operand of a quantified comparison or a subquery membership under its
+/// proved conversion. Compared with a subquery, a row constructor converts field by field and is
+/// spelled `(a, b)` without `ROW`, and a one-field row as its field alone, as PostgreSQL stores
+/// them.
+fn tested_operand_text(
+    left: &Expr,
+    operand: QuantifiedOperand<'_>,
+    against_subquery: bool,
+    depth: usize,
+    context: &RenderContext<'_>,
+) -> Result<String, CanonicalizeError> {
+    let inconsistent = |reason: &str| Err(CanonicalizeError::Unsupported(reason.to_string()));
+    let fields = || against_subquery.then(|| row_fields(left)).flatten();
+    let conversions = match operand {
+        QuantifiedOperand::Value(Some(_)) if fields().is_some() => {
+            return inconsistent("A row compared with a subquery converts field by field");
+        }
+        QuantifiedOperand::Value(conversion) => {
+            return coerced_operand_text(left, conversion, true, depth, context);
+        }
+        QuantifiedOperand::Row(conversions) => conversions,
+    };
+    let Some(fields) = fields() else {
+        return inconsistent("A row proof needs a row constructor compared with a subquery");
+    };
+    if fields.is_empty() || conversions.len() != fields.len() {
+        return inconsistent("A row proof must convert every field of the row");
+    }
+    if let ([field], [conversion]) = (fields.as_slice(), conversions) {
+        return coerced_operand_text(field, *conversion, true, depth + 1, context);
+    }
+    let fields = fields
+        .iter()
+        .zip(conversions)
+        .map(|(field, conversion)| {
+            coerced_operand_text(field, *conversion, false, depth + 1, context)
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    Ok(format!("({fields})"))
+}
+
+/// Returns the fields of a row constructor, `(a, b)` or `ROW(a, b)`, under any parentheses. A
+/// quoted or qualified `ROW` names a function, and so does one with anything beyond unnamed
+/// arguments.
+fn row_fields(expr: &Expr) -> Option<Vec<&Expr>> {
+    match without_parentheses(expr) {
+        Expr::Tuple(fields) => Some(fields.iter().collect()),
+        Expr::Function(function) if is_plain_call(function) => {
+            let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice() else {
+                return None;
+            };
+            let FunctionArguments::List(list) = &function.args else {
+                return None;
+            };
+            if name.quote_style.is_some()
+                || !name.value.eq_ignore_ascii_case("ROW")
+                || list.duplicate_treatment.is_some()
+                || !list.clauses.is_empty()
+            {
+                return None;
+            }
+            list.args
+                .iter()
+                .map(|argument| match argument {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(field)) => Some(field),
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => None,
+    }
 }
 
 /// Spells the right operand of a quantified comparison with its elements and the array it yields

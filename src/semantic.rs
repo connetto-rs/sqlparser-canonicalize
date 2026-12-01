@@ -112,6 +112,21 @@ pub enum QuantifiedElements<'a> {
     PushedCast(&'a [Option<Conversion<'a>>]),
 }
 
+/// How the tested operand of a quantified comparison or a subquery membership converts before
+/// the comparison.
+#[derive(Clone, Copy, Debug)]
+pub enum QuantifiedOperand<'a> {
+    /// The tested operand converts as one value.
+    Value(Option<Conversion<'a>>),
+    /// The tested operand is a row constructor, `(a, b)` or `ROW(a, b)`, compared with a
+    /// subquery, with each field's conversion in written order.
+    ///
+    /// PostgreSQL compares each field with the subquery's output column at its position, so each
+    /// field converts on its own. The row is spelled `(a, b)` without `ROW`, and a one-field
+    /// `ROW(a)` as its field alone, as PostgreSQL stores them.
+    Row(&'a [Option<Conversion<'a>>]),
+}
+
 /// Proved conversions of a quantified comparison, `left op ANY (right)`, `left op SOME (right)`
 /// or `left op ALL (right)`, or of a subquery membership, `left IN (subquery)` or
 /// `left NOT IN (subquery)`, applied where PostgreSQL applies them.
@@ -121,8 +136,8 @@ pub enum QuantifiedElements<'a> {
 /// and, for `NOT IN`, as `NOT (left IN (subquery))`, so its proof converts only `left`.
 #[derive(Clone, Copy, Debug)]
 pub struct QuantifiedCoercions<'a> {
-    /// The left operand's conversion.
-    pub left: Option<Conversion<'a>>,
+    /// How the left operand converts.
+    pub left: QuantifiedOperand<'a>,
     /// The conversions of the right operand's elements.
     pub elements: QuantifiedElements<'a>,
     /// The conversion of the array the right operand yields once its elements convert, such
@@ -221,7 +236,10 @@ pub trait SemanticContext {
     /// [`QuantifiedElements::PushedCast`], [`constructor_cast`](Self::constructor_cast) or
     /// [`identity_cast`](Self::identity_cast). A subquery membership is then spelled as
     /// PostgreSQL stores it, and its proof must convert neither the subquery's rows nor an
-    /// array, as [`QuantifiedElements::Whole`] with no `array`.
+    /// array, as [`QuantifiedElements::Whole`] with no `array`. A row constructor compared with a
+    /// subquery converts only field by field, as [`QuantifiedOperand::Row`] with one conversion
+    /// per field. A proof converting such a row as one value is refused, and so is a field proof
+    /// for any other operand.
     ///
     /// # Errors
     /// Returns an error for a foreign occurrence or unavailable required proof.
@@ -231,7 +249,8 @@ pub trait SemanticContext {
     ) -> Result<Option<QuantifiedCoercions<'_>>, CanonicalizeError>;
 
     /// Returns the proved conversions of a call's arguments, asked for every plain function
-    /// call with an argument list.
+    /// call with an argument list, except a `ROW(...)` constructor whose fields
+    /// [`QuantifiedOperand::Row`] converts.
     ///
     /// Every conversion is bound by the same proof obligations as
     /// [`operator_coercions`](Self::operator_coercions), and the proof must hold one entry per
