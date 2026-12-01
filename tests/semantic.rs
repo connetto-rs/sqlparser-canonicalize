@@ -9,7 +9,8 @@ use sqlparser::parser::Parser;
 use sqlparser_canonicalize::{
     ArrayCoercions, CallCoercions, CanonicalizeError, Canonicalizer, Conversion,
     MembershipCoercions, MembershipElement, OperatorCoercions, PatternCoercions,
-    QuantifiedCoercions, QuantifiedElements, RangeCoercions, SemanticContext, hash_canonical,
+    QuantifiedCoercions, QuantifiedElements, QuantifiedOperand, RangeCoercions, SemanticContext,
+    hash_canonical,
 };
 
 struct Evidence<'a> {
@@ -1006,7 +1007,7 @@ fn a_converted_folded_number_takes_the_cast_of_its_cast_postgresql_stores() {
     reconcile_quantified(
         "n = ANY (ARRAY[-1, 2.5])",
         QuantifiedCoercions {
-            left: None,
+            left: QuantifiedOperand::Value(None),
             elements: QuantifiedElements::Constructor(&[to_constant, None]),
             array: None,
         },
@@ -1181,7 +1182,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
         reconcile_quantified(
             "c = ANY (ARRAY['ab '::varchar, 'x'])",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Constructor(&[None, to_varchar]),
                 array: to_bpchar_array,
             },
@@ -1193,7 +1194,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
         reconcile_quantified(
             "c = ANY (ARRAY['x'::char(2), 'ab '::varchar])",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Constructor(&[None, to_bpchar]),
                 array: None,
             },
@@ -1204,7 +1205,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     reconcile_quantified(
         "c = ANY (ARRAY['ab '::text])",
         QuantifiedCoercions {
-            left: to_text,
+            left: QuantifiedOperand::Value(to_text),
             elements: QuantifiedElements::Constructor(&[None]),
             array: None,
         },
@@ -1213,7 +1214,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     reconcile_quantified(
         "s = ANY (ARRAY['ab ', 'x'])",
         QuantifiedCoercions {
-            left: None,
+            left: QuantifiedOperand::Value(None),
             elements: QuantifiedElements::Constructor(&[to_text, to_text]),
             array: None,
         },
@@ -1223,7 +1224,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
         reconcile_quantified(
             "v = ANY (ARRAY['a', 'b'])",
             QuantifiedCoercions {
-                left: to_text,
+                left: QuantifiedOperand::Value(to_text),
                 elements: QuantifiedElements::Constructor(&[to_text, to_text]),
                 array: None,
             },
@@ -1235,7 +1236,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
         reconcile_quantified(
             "s <> ALL (ARRAY['a'::varchar, 'b'])",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Constructor(&[None, to_varchar]),
                 array: to_text_array,
             },
@@ -1247,7 +1248,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
         reconcile_quantified(
             "s = ANY (ARRAY['a', 'b']::text[])",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::PushedCast(&[to_text, to_text]),
                 array: None,
             },
@@ -1258,7 +1259,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     reconcile_quantified(
         "c = ANY (CAST((ARRAY['a', 'b']) AS varchar[]))",
         QuantifiedCoercions {
-            left: None,
+            left: QuantifiedOperand::Value(None),
             elements: QuantifiedElements::PushedCast(&[to_varchar, to_varchar]),
             array: to_bpchar_array,
         },
@@ -1268,7 +1269,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
         reconcile_quantified(
             "s = ANY ('{a,b}')",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Whole,
                 array: to_text_array,
             },
@@ -1279,7 +1280,7 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     reconcile_quantified(
         "s = SOME (ARRAY['a'])",
         QuantifiedCoercions {
-            left: None,
+            left: QuantifiedOperand::Value(None),
             elements: QuantifiedElements::Constructor(&[to_text]),
             array: None,
         },
@@ -1287,13 +1288,14 @@ fn proved_quantified_comparisons_match_postgresql_deparse() {
     );
 }
 
-/// Returns the `IN` occurrence at the root of `expr` or on the right of its connective.
-fn membership_occurrence(expr: &Expr) -> &Expr {
+/// Returns the `IN`, `ANY` or `ALL` occurrence at the root of `expr` or on the right of its
+/// connective.
+fn tested_occurrence(expr: &Expr) -> &Expr {
     match expr {
-        Expr::BinaryOp { right, .. } => membership_occurrence(right),
-        Expr::Nested(inner) => membership_occurrence(inner),
-        Expr::In { .. } => expr,
-        _ => panic!("expected an IN occurrence"),
+        Expr::BinaryOp { right, .. } => tested_occurrence(right),
+        Expr::Nested(inner) => tested_occurrence(inner),
+        Expr::In { .. } | Expr::AnyOp { .. } | Expr::AllOp { .. } => expr,
+        _ => panic!("expected an IN, ANY or ALL occurrence"),
     }
 }
 
@@ -1338,9 +1340,9 @@ fn proved_subquery_memberships_match_postgresql_deparse() {
         let declared = parse(declared);
         let context = Evidence {
             quantified: vec![(
-                membership_occurrence(&declared),
+                tested_occurrence(&declared),
                 QuantifiedCoercions {
-                    left,
+                    left: QuantifiedOperand::Value(left),
                     elements: QuantifiedElements::Whole,
                     array: None,
                 },
@@ -1354,12 +1356,148 @@ fn proved_subquery_memberships_match_postgresql_deparse() {
     }
 }
 
+/// Returns the proof of a comparison with a subquery that converts only `left`.
+fn subquery_proof(left: QuantifiedOperand<'_>) -> QuantifiedCoercions<'_> {
+    QuantifiedCoercions {
+        left,
+        elements: QuantifiedElements::Whole,
+        array: None,
+    }
+}
+
+#[test]
+fn proved_row_subquery_comparisons_match_postgresql_deparse() {
+    let text = data_type("TEXT");
+    let to_text = Some(Conversion::Cast(&text));
+    let (uuid, bigint) = (
+        parse("'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid"),
+        parse("'7'::bigint"),
+    );
+    let constants = [
+        Some(Conversion::Constant(&uuid)),
+        Some(Conversion::Constant(&bigint)),
+    ];
+    for (declared, fields, deparsed, canonical) in [
+        (
+            "(org, kind) IN (SELECT org, kind FROM caps)",
+            &[None, to_text][..],
+            "((org, (kind)::text) IN ( SELECT org, kind FROM caps))",
+            "(org, CAST(kind AS TEXT)) IN (SELECT org, kind FROM caps)",
+        ),
+        (
+            "(kind, n) <> ALL (SELECT s, i FROM t)",
+            &[to_text, None],
+            "(((kind)::text, n) <> ALL ( SELECT s, i FROM t))",
+            "(CAST(kind AS TEXT), n) != ALL(SELECT s, i FROM t)",
+        ),
+        (
+            "(kind, n) NOT IN (SELECT s, i FROM t)",
+            &[to_text, None],
+            "(NOT (((kind)::text, n) IN ( SELECT s, i FROM t)))",
+            "NOT ((CAST(kind AS TEXT), n) IN (SELECT s, i FROM t))",
+        ),
+        (
+            "(kind, n) < ANY (SELECT s, i FROM t)",
+            &[to_text, None],
+            "(((kind)::text, n) < ANY ( SELECT s, i FROM t))",
+            "(CAST(kind AS TEXT), n) < ANY(SELECT s, i FROM t)",
+        ),
+        (
+            "('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', '7') IN (SELECT g, i FROM t)",
+            &constants,
+            "(('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, '7'::bigint) IN ( SELECT g, i FROM t))",
+            "(CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID), CAST('7' AS BIGINT)) IN (SELECT g, i FROM t)",
+        ),
+        (
+            "ROW(kind, n) IN (SELECT s, i FROM t)",
+            &[to_text, None],
+            "(((kind)::text, n) IN ( SELECT s, i FROM t))",
+            "(CAST(kind AS TEXT), n) IN (SELECT s, i FROM t)",
+        ),
+        (
+            "ROW(kind) IN (SELECT s FROM t)",
+            &[to_text],
+            "((kind)::text IN ( SELECT s FROM t))",
+            "CAST(kind AS TEXT) IN (SELECT s FROM t)",
+        ),
+        (
+            "row(kind) <> ALL (SELECT s FROM t)",
+            &[None],
+            "(kind <> ALL ( SELECT s FROM t))",
+            "kind != ALL(SELECT s FROM t)",
+        ),
+        (
+            "(kind COLLATE \"C\", n) IN (SELECT s, i FROM t)",
+            &[to_text, None],
+            "((((kind)::text COLLATE \"C\"), n) IN ( SELECT s, i FROM t))",
+            "(CAST(kind AS TEXT) COLLATE \"C\", n) IN (SELECT s, i FROM t)",
+        ),
+        (
+            "i > 0 AND ((kind, n)) IN (SELECT s, i FROM t)",
+            &[to_text, None],
+            "((i > 0) AND (((kind)::text, n) IN ( SELECT s, i FROM t)))",
+            "((i > 0) AND ((CAST(kind AS TEXT), n) IN (SELECT s, i FROM t)))",
+        ),
+    ] {
+        let declared = parse(declared);
+        let context = Evidence {
+            quantified: vec![(
+                tested_occurrence(&declared),
+                subquery_proof(QuantifiedOperand::Row(fields)),
+            )],
+            ..Evidence::empty(&declared)
+        };
+        let declared = normalize(&context).unwrap();
+        assert_eq!(declared, canonical);
+        let deparsed = parse(deparsed);
+        assert_eq!(declared, normalize(&Evidence::empty(&deparsed)).unwrap());
+    }
+}
+
+/// A strict context lists no call answer, so this renders only when a `ROW(...)` constructor
+/// whose fields a row proof converts is never asked of `call_coercions`.
+#[test]
+fn a_row_converted_field_by_field_is_never_asked_as_a_call() {
+    let declared = parse("ROW(kind, n) IN (SELECT 'a', 1 FROM u)");
+    let text = data_type("TEXT");
+    let fields = [Some(Conversion::Cast(&text)), None];
+    let Expr::In { expr: row, .. } = &declared else {
+        panic!("expected a subquery membership")
+    };
+    let Expr::Function(function) = row.as_ref() else {
+        panic!("expected a ROW constructor")
+    };
+    let FunctionArguments::List(arguments) = &function.args else {
+        panic!("expected ROW fields")
+    };
+    let [
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(kind)),
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(n)),
+    ] = arguments.args.as_slice()
+    else {
+        panic!("expected two unnamed fields")
+    };
+    let context = Evidence {
+        columns: vec![
+            (kind, reference(&["p", "kind"])),
+            (n, reference(&["p", "n"])),
+        ],
+        quantified: vec![(&declared, subquery_proof(QuantifiedOperand::Row(&fields)))],
+        strict: true,
+        ..Evidence::empty(&declared)
+    };
+    assert_eq!(
+        normalize(&context).unwrap(),
+        "(CAST(p.kind AS TEXT), p.n) IN (SELECT 'a', 1 FROM u)"
+    );
+}
+
 #[test]
 fn a_proved_quantified_comparison_nested_in_a_check_keeps_the_deparsed_grouping() {
     let text = data_type("TEXT");
     let elements = [Some(Conversion::Cast(&text))];
     let coercions = QuantifiedCoercions {
-        left: None,
+        left: QuantifiedOperand::Value(None),
         elements: QuantifiedElements::Constructor(&elements),
         array: None,
     };
@@ -1413,7 +1551,7 @@ fn a_pushed_cast_is_never_asked_as_an_identity() {
         quantified: vec![(
             &declared,
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::PushedCast(&elements),
                 array: None,
             },
@@ -1438,7 +1576,7 @@ fn inconsistent_quantified_proofs_are_refused() {
         (
             "s = ANY ('{a,b}')",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Constructor(&[to_text, to_text]),
                 array: None,
             },
@@ -1446,7 +1584,7 @@ fn inconsistent_quantified_proofs_are_refused() {
         (
             "s = ANY (ARRAY['a', 'b'])",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Constructor(&[to_text]),
                 array: None,
             },
@@ -1454,7 +1592,7 @@ fn inconsistent_quantified_proofs_are_refused() {
         (
             "s = ANY (ARRAY['a'])",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::PushedCast(&[to_text]),
                 array: None,
             },
@@ -1462,7 +1600,7 @@ fn inconsistent_quantified_proofs_are_refused() {
         (
             "s = ANY ('{a}'::text[])",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::PushedCast(&[to_text]),
                 array: None,
             },
@@ -1470,7 +1608,7 @@ fn inconsistent_quantified_proofs_are_refused() {
         (
             "s = ANY (SELECT t FROM u)",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Whole,
                 array: to_text_array,
             },
@@ -1478,7 +1616,7 @@ fn inconsistent_quantified_proofs_are_refused() {
         (
             "s = ANY (ARRAY['a'])",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Constructor(&[None]),
                 array: Some(Conversion::Constant(&constant)),
             },
@@ -1486,7 +1624,7 @@ fn inconsistent_quantified_proofs_are_refused() {
         (
             "s IN (SELECT t FROM u)",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Whole,
                 array: to_text_array,
             },
@@ -1494,7 +1632,7 @@ fn inconsistent_quantified_proofs_are_refused() {
         (
             "s NOT IN (SELECT t FROM u)",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Constructor(&[to_text]),
                 array: None,
             },
@@ -1502,10 +1640,42 @@ fn inconsistent_quantified_proofs_are_refused() {
         (
             "s IN (SELECT t FROM u)",
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::PushedCast(&[to_text]),
                 array: None,
             },
+        ),
+        (
+            "(s, i) IN (SELECT t, i FROM u)",
+            subquery_proof(QuantifiedOperand::Row(&[to_text])),
+        ),
+        (
+            "s IN (SELECT t FROM u)",
+            subquery_proof(QuantifiedOperand::Row(&[to_text])),
+        ),
+        (
+            "(s, i) = ANY (x)",
+            subquery_proof(QuantifiedOperand::Row(&[to_text, None])),
+        ),
+        (
+            "(s, i) NOT IN (SELECT t, i FROM u)",
+            subquery_proof(QuantifiedOperand::Value(to_text)),
+        ),
+        (
+            "ROW(s) = ANY (SELECT t FROM u)",
+            subquery_proof(QuantifiedOperand::Value(to_text)),
+        ),
+        (
+            "\"row\"(s, i) IN (SELECT t, i FROM u)",
+            subquery_proof(QuantifiedOperand::Row(&[to_text, None])),
+        ),
+        (
+            "public.row(s, i) IN (SELECT t, i FROM u)",
+            subquery_proof(QuantifiedOperand::Row(&[to_text, None])),
+        ),
+        (
+            "ROW() IN (SELECT t FROM u)",
+            subquery_proof(QuantifiedOperand::Row(&[])),
         ),
     ] {
         let root = parse(sql);
@@ -2210,7 +2380,7 @@ fn a_proved_identity_cast_matches_the_deparse_that_drops_it() {
         quantified: vec![(
             &declared,
             QuantifiedCoercions {
-                left: None,
+                left: QuantifiedOperand::Value(None),
                 elements: QuantifiedElements::Whole,
                 array: None,
             },
