@@ -11,11 +11,7 @@ mod canonicalize;
 mod semantic;
 
 pub use canonicalize::{Canonicalizer, hash_canonical};
-pub use semantic::{
-    ArrayCoercions, CallCoercions, Conversion, MembershipCoercions, MembershipElement,
-    OperatorCoercions, PatternCoercions, QuantifiedCoercions, QuantifiedElements,
-    QuantifiedOperand, RangeCoercions, SemanticContext,
-};
+pub use semantic::{CanonicalExpression, SemanticContext, Site};
 
 /// Why a predicate could not be turned into canonical text.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
