@@ -1736,7 +1736,7 @@ fn proved_row_subquery_comparisons_match_postgresql_deparse() {
 }
 
 /// A strict context lists no call answer, so this renders only when a `ROW(...)` constructor
-/// whose fields a row proof converts is never asked of `call_coercions`.
+/// whose fields a row proof converts is never asked of `call_resolution`.
 #[test]
 fn a_row_converted_field_by_field_is_never_asked_as_a_call() {
     let declared = parse("ROW(kind, n) IN (SELECT 'a', 1 FROM u)");
