@@ -11,7 +11,8 @@ mod canonicalize;
 mod semantic;
 
 pub use canonicalize::{Canonicalizer, hash_canonical};
-pub use semantic::{CanonicalExpression, SemanticContext, Site};
+pub use semantic::{CanonicalExpression, SemanticContext};
+pub use sqlparser_expr_eval::Site;
 
 /// Why a predicate could not be turned into canonical text.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
