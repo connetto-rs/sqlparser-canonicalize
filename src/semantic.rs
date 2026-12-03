@@ -6,30 +6,9 @@ use core::{
 
 use seahash::SeaHasher;
 use sqlparser::ast::{DataType, Expr, Ident};
-use sqlparser_expr_eval::Context;
+use sqlparser_expr_eval::{Context, Site};
 
 use crate::CanonicalizeError;
-
-/// The treatment of `NULL` at an expression's use site.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum Site {
-    /// Only `TRUE` admits a row.
-    Filter,
-    /// Only `FALSE` rejects a row.
-    Check,
-    /// All values remain distinguishable.
-    Value,
-}
-
-impl Site {
-    pub(crate) const fn negated(self) -> Self {
-        match self {
-            Self::Filter => Self::Check,
-            Self::Check => Self::Filter,
-            Self::Value => Self::Value,
-        }
-    }
-}
 
 /// Canonical SQL paired with the site that determines its meaning.
 #[derive(Clone, Debug, Eq, PartialEq)]
