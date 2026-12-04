@@ -2,7 +2,8 @@ use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{Expr, Ident, SetExpr, Statement};
 use sqlparser::dialect::{
     AnsiDialect, BigQueryDialect, ClickHouseDialect, DatabricksDialect, Dialect, DuckDbDialect,
-    GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
+    GenericDialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect, SQLiteDialect,
+    SnowflakeDialect,
 };
 use sqlparser::parser::Parser;
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, hash_canonical};
@@ -1226,6 +1227,9 @@ fn aggregate_and_window_calls_are_refused() {
             "string_agg(x, ',' ORDER BY x) = 'a'",
         ],
     );
+    for dialect in [&GenericDialect {} as &dyn Dialect, &OracleDialect {}] {
+        assert_unsupported(dialect, &["max(x) KEEP (DENSE_RANK FIRST ORDER BY d) > 1"]);
+    }
 }
 
 #[test]

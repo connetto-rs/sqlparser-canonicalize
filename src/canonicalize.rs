@@ -3642,7 +3642,7 @@ fn function_text<C: SemanticContext>(
 }
 
 /// Reports whether `function` is a plain call, with no parameters, filter, null treatment,
-/// window or ordered set.
+/// window, ordered set or `KEEP` clause.
 fn is_plain_call(function: &Function) -> bool {
     let Function {
         name: _,
@@ -3653,6 +3653,7 @@ fn is_plain_call(function: &Function) -> bool {
         null_treatment,
         over,
         within_group,
+        keep,
     } = function;
     !*uses_odbc_syntax
         && matches!(parameters, FunctionArguments::None)
@@ -3660,6 +3661,7 @@ fn is_plain_call(function: &Function) -> bool {
         && null_treatment.is_none()
         && over.is_none()
         && within_group.is_empty()
+        && keep.is_none()
 }
 
 /// Spells call arguments in written order, each under its proved conversion when `conversions`
