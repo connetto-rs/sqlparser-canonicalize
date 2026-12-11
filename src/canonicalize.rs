@@ -12,6 +12,7 @@ use sqlparser_expr_eval::{
     Evaluation, EvaluationSettings, Guarantees, MembershipCoercions, MembershipElement,
     OccurrenceFacts, OperatorCoercions, Outcomes, PatternCoercions, PostgreSqlOptions,
     QuantifiedCoercions, QuantifiedElements, Type, Volatility, coerce, evaluate_with_facts,
+    syntax::unnest,
 };
 
 use seahash::SeaHasher;
@@ -722,7 +723,7 @@ fn write_chain_grouping(
     children: &[(&Expr, String)],
     output: &mut String,
 ) -> usize {
-    if let Expr::BinaryOp { left, op, right } = without_parentheses(expression)
+    if let Expr::BinaryOp { left, op, right } = unnest(expression)
         && op == operator
     {
         output.push('(');
@@ -964,7 +965,7 @@ fn boolean_rewrite<C: SemanticContext>(
         op: UnaryOperator::Not,
         expr,
     } = expression
-        && let comparison @ Expr::BinaryOp { left, right, .. } = without_parentheses(expr)
+        && let comparison @ Expr::BinaryOp { left, right, .. } = unnest(expr)
     {
         let resolution = {
             let mut evidence = semantic.evidence.borrow_mut();
@@ -2116,7 +2117,7 @@ fn coerced_operand_evaluated_text<C: SemanticContext>(
         && let Some(node) = facts.get(operand)
         && node.identity_cast()
         && (has_explicit_collation(operand) || node.base().constant().is_none())
-        && let Some(conversions) = facts.pushed_cast(without_parentheses(written_constructor))
+        && let Some(conversions) = facts.pushed_cast(unnest(written_constructor))
     {
         let text = array_constructor_text(
             constructor
@@ -2296,7 +2297,7 @@ fn domain_literal_text<C: SemanticContext>(
             expr,
             data_type,
             format: None,
-        } => match without_parentheses(expr) {
+        } => match unnest(expr) {
             Expr::Value(literal) => (literal, data_type),
             _ => return Ok(None),
         },
@@ -2381,7 +2382,7 @@ fn resolved_written_cast_text<C: SemanticContext>(
     tight: bool,
     context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
-    with_expression_facts(without_parentheses(operand), context, |context| {
+    with_expression_facts(unnest(operand), context, |context| {
         resolved_written_cast_evaluated_text(expression, operand, data_type, depth, tight, context)
     })
 }
@@ -2397,7 +2398,7 @@ fn resolved_written_cast_evaluated_text<C: SemanticContext>(
     let Some(mut evidence) = context.evidence() else {
         return Ok(None);
     };
-    let operand = without_parentheses(operand);
+    let operand = unnest(operand);
     let value = evaluate_operand(operand, &mut **evidence, context)?;
     let Some(source) = value.ty() else {
         return Ok(None);
@@ -2499,7 +2500,7 @@ fn is_literal_cast<C: SemanticContext>(mut expr: &Expr, context: &RenderContext<
                 if is_literal(operand, context) {
                     return true;
                 }
-                expr = without_parentheses(operand);
+                expr = unnest(operand);
             }
             Expr::TypedString(typed) => return !typed.uses_odbc_syntax,
             Expr::Interval(interval) => return is_literal(&interval.value, context),
@@ -2975,7 +2976,7 @@ fn quantified_text<C: SemanticContext>(
         let left = spelled!(tested_operand_text(
             left,
             coercions.as_ref(),
-            matches!(without_parentheses(right), Expr::Subquery(_)),
+            matches!(unnest(right), Expr::Subquery(_)),
             depth,
             context,
         ));
@@ -3070,7 +3071,7 @@ fn tested_operand_text<C: SemanticContext>(
 /// quoted or qualified `ROW` names a function, and so does one with anything beyond unnamed
 /// arguments.
 fn row_fields(expr: &Expr) -> Option<Vec<&Expr>> {
-    match without_parentheses(expr) {
+    match unnest(expr) {
         Expr::Tuple(fields) => Some(fields.iter().collect()),
         Expr::Function(function) if is_plain_call(function) => {
             let ([ObjectNamePart::Identifier(name)], FunctionArguments::List(list)) =
@@ -3109,14 +3110,14 @@ fn quantified_array_text<C: SemanticContext>(
     let inconsistent = |reason: &str| CanonicalizeError::Unsupported(reason.to_string());
     let (constructor, conversions) = match element_conversions {
         QuantifiedElements::Whole => {
-            if matches!(without_parentheses(right), Expr::Subquery(_)) {
+            if matches!(unnest(right), Expr::Subquery(_)) {
                 return Err(inconsistent(
                     "A quantified subquery yields rows, never an array to convert",
                 ));
             }
             return coerced_operand_text(right, array, false, false, depth, context);
         }
-        QuantifiedElements::Constructor(conversions) => match without_parentheses(right) {
+        QuantifiedElements::Constructor(conversions) => match unnest(right) {
             Expr::Array(constructor) => (constructor, conversions),
             _ => {
                 return Err(inconsistent(
@@ -3124,16 +3125,14 @@ fn quantified_array_text<C: SemanticContext>(
                 ));
             }
         },
-        QuantifiedElements::PushedCast(conversions) => {
-            match cast_constructor(without_parentheses(right)) {
-                Some(constructor) => (constructor, conversions),
-                None => {
-                    return Err(inconsistent(
-                        "A pushed cast proof needs a cast over an ARRAY constructor on the right",
-                    ));
-                }
+        QuantifiedElements::PushedCast(conversions) => match cast_constructor(unnest(right)) {
+            Some(constructor) => (constructor, conversions),
+            None => {
+                return Err(inconsistent(
+                    "A pushed cast proof needs a cast over an ARRAY constructor on the right",
+                ));
             }
-        }
+        },
     };
     if conversions.len() != constructor.elem.len() {
         return Err(inconsistent(
@@ -3165,18 +3164,10 @@ fn cast_constructor(expr: &Expr) -> Option<&Array> {
     else {
         return None;
     };
-    match without_parentheses(expr) {
+    match unnest(expr) {
         Expr::Array(constructor) => Some(constructor),
         _ => None,
     }
-}
-
-/// Returns `expr` without the parentheses enclosing it.
-fn without_parentheses(mut expr: &Expr) -> &Expr {
-    while let Expr::Nested(inner) = expr {
-        expr = inner;
-    }
-    expr
 }
 
 /// Spells the parenthesized argument of `ANY`, `ALL` or `LIKE ANY`. A tuple or a subquery
@@ -3188,10 +3179,7 @@ fn argument_text<C: SemanticContext>(
 ) -> Result<String, CanonicalizeError> {
     let text = normalize_expr_inner(argument, depth + 1, false, context)?;
     Ok(
-        if matches!(
-            without_parentheses(argument),
-            Expr::Tuple(_) | Expr::Subquery(_)
-        ) {
+        if matches!(unnest(argument), Expr::Tuple(_) | Expr::Subquery(_)) {
             text
         } else {
             format!("({text})")
@@ -3937,7 +3925,7 @@ fn literal_is(expression: &Expr, expected: KnownLiteral) -> bool {
         KnownLiteral::Null => Value::Null,
         KnownLiteral::True => Value::Boolean(true),
     };
-    matches!(without_parentheses(expression), Expr::Value(literal) if literal.value == value)
+    matches!(unnest(expression), Expr::Value(literal) if literal.value == value)
 }
 
 /// Spells an object name that names a column, refusing a part computed by a function.
