@@ -1867,19 +1867,37 @@ fn unproved_row_comparisons_read_field_by_field() {
     }
 }
 
-#[test]
-fn row_comparisons_postgresql_keeps_whole_are_not_split() {
-    for (declared, split) in [
-        ("(a, b) < (c, d)", "((a < c) AND (b < d))"),
-        ("(a, b) = (c, d, e)", "((a = c) AND (b = d))"),
-    ] {
-        let declared = parse(declared);
-        let split = parse(split);
+/// Asserts that each pair of expressions canonicalizes to two different texts without proofs.
+fn assert_canonically_distinct(pairs: &[(&str, &str)]) {
+    for (left, right) in pairs {
+        let left = parse(left);
+        let right = parse(right);
         assert_ne!(
-            normalize(&mut Evidence::empty(&declared)).unwrap(),
-            normalize(&mut Evidence::empty(&split)).unwrap()
+            normalize(&mut Evidence::empty(&left)).unwrap(),
+            normalize(&mut Evidence::empty(&right)).unwrap()
         );
     }
+}
+
+#[test]
+fn row_comparisons_postgresql_keeps_whole_are_not_split() {
+    assert_canonically_distinct(&[
+        ("(a, b) < (c, d)", "((a < c) AND (b < d))"),
+        ("(a, b) = (c, d, e)", "((a = c) AND (b = d))"),
+    ]);
+}
+
+#[test]
+fn a_row_resolution_error_refuses_the_expression() {
+    let declared = parse("(a, b) = (c, d)");
+    let mut context = Evidence {
+        strict: true,
+        ..Evidence::empty(&declared)
+    };
+    assert!(matches!(
+        normalize(&mut context),
+        Err(CanonicalizeError::Unsupported(reason)) if reason == "foreign row occurrence"
+    ));
 }
 
 /// PostgreSQL refuses to compare rows of zero width, so they have no field-wise spelling.
@@ -2369,7 +2387,7 @@ fn absent_evidence_does_not_erase_explicit_casts() {
 
 #[test]
 fn semantic_rendering_preserves_operation_order_and_boolean_grouping() {
-    for (left, right) in [
+    assert_canonically_distinct(&[
         ("a = b", "b = a"),
         ("a > b", "b < a"),
         ("a + b", "b + a"),
@@ -2378,14 +2396,7 @@ fn semantic_rendering_preserves_operation_order_and_boolean_grouping() {
         ("a OR b", "b OR a"),
         ("a IN (3, 1, 2)", "a IN (1, 2, 3)"),
         ("a IS DISTINCT FROM b", "b IS DISTINCT FROM a"),
-    ] {
-        let left = parse(left);
-        let right = parse(right);
-        assert_ne!(
-            normalize(&mut Evidence::empty(&left)).unwrap(),
-            normalize(&mut Evidence::empty(&right)).unwrap()
-        );
-    }
+    ]);
 }
 
 #[test]
