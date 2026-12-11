@@ -1467,7 +1467,11 @@ fn normalize_expr_evaluated<C: SemanticContext>(
 
     let text = match expr {
         Expr::BinaryOp { left, op, right } => {
-            if context.is_semantic() {
+            if context.is_semantic()
+                && let Some(text) = row_comparison_text(expr, depth, context)?
+            {
+                text
+            } else if context.is_semantic() {
                 let operator = operator_text(op)?;
                 let coercions = if matches!(op, BinaryOperator::And | BinaryOperator::Or) {
                     None
@@ -1478,14 +1482,7 @@ fn normalize_expr_evaluated<C: SemanticContext>(
                         .transpose()?
                         .flatten()
                 };
-                match comparison_text(left, operator, right, coercions.as_ref(), depth, context)? {
-                    Some(text) => text,
-                    None => format!(
-                        "({} {operator} {})",
-                        normalize_expr_inner(left, depth + 1, true, context)?,
-                        normalize_expr_inner(right, depth + 1, true, context)?
-                    ),
-                }
+                binary_text(left, operator, right, coercions.as_ref(), depth, context)?
             } else if matches!(op, BinaryOperator::And | BinaryOperator::Or) {
                 let mut children = collect_flat_children(left, op);
                 children.extend(collect_flat_children(right, op));
@@ -2032,6 +2029,88 @@ fn normalize_expr_evaluated<C: SemanticContext>(
     } else {
         text
     })
+}
+
+/// Spells `=` or `<>` between two row constructors of one width as the parser reads it, the `AND`
+/// or `OR` of one comparison per field pair in written order, each under its proved conversions.
+fn row_comparison_text<C: SemanticContext>(
+    occurrence: &Expr,
+    depth: usize,
+    context: &RenderContext<'_, C>,
+) -> Result<Option<String>, CanonicalizeError> {
+    let Expr::BinaryOp {
+        left,
+        op: operator @ (BinaryOperator::Eq | BinaryOperator::NotEq),
+        right,
+    } = occurrence
+    else {
+        return Ok(None);
+    };
+    if !context.canonicalizer.rows_compare_by_field {
+        return Ok(None);
+    }
+    let (Some(left), Some(right)) = (row_fields(left), row_fields(right)) else {
+        return Ok(None);
+    };
+    if left.is_empty() || left.len() != right.len() {
+        return Ok(None);
+    }
+    let proofs = context
+        .evidence()
+        .map(|mut evidence| evidence.row_coercions(occurrence))
+        .transpose()?
+        .flatten();
+    if proofs
+        .as_ref()
+        .is_some_and(|proofs| proofs.len() != left.len())
+    {
+        return Err(refused("a row proof without one comparison per field"));
+    }
+    let separator = if *operator == BinaryOperator::Eq {
+        " AND "
+    } else {
+        " OR "
+    };
+    let operator = operator_text(operator)?;
+    let mut text = "(".repeat(left.len() - 1);
+    for (index, (left, right)) in left.into_iter().zip(right).enumerate() {
+        let proof = proofs.as_ref().and_then(|proofs| proofs[index].as_ref());
+        if index != 0 {
+            text.push_str(separator);
+        }
+        text.push_str(&binary_text(
+            left,
+            operator,
+            right,
+            proof,
+            depth + 1,
+            context,
+        )?);
+        if index != 0 {
+            text.push(')');
+        }
+    }
+    Ok(Some(text))
+}
+
+/// Spells `(left operator right)` under the proved conversions, or as written when a conversion
+/// has no spelling.
+fn binary_text<C: SemanticContext>(
+    left: &Expr,
+    operator: &str,
+    right: &Expr,
+    coercions: Option<&OperatorCoercions<C::Operator, C::Cast, C::Type>>,
+    depth: usize,
+    context: &RenderContext<'_, C>,
+) -> Result<String, CanonicalizeError> {
+    match comparison_text(left, operator, right, coercions, depth, context)? {
+        Some(text) => Ok(text),
+        None => Ok(format!(
+            "({} {operator} {})",
+            normalize_expr_inner(left, depth + 1, true, context)?,
+            normalize_expr_inner(right, depth + 1, true, context)?
+        )),
+    }
 }
 
 /// Spells `(left operator right)` with each operand under its proved conversion.
@@ -4051,6 +4130,9 @@ pub struct Canonicalizer<'a> {
     plus_is_numeric: bool,
     /// Whether comparing two operands uses the same collation in either order.
     collation_is_symmetric: bool,
+    /// Whether the parser reads `=` and `<>` between two row constructors as one comparison per
+    /// field pair.
+    rows_compare_by_field: bool,
 }
 
 impl<'a> Canonicalizer<'a> {
@@ -4090,6 +4172,7 @@ impl<'a> Canonicalizer<'a> {
             type_keywords_are_synonyms: dialect.is::<PostgreSqlDialect>(),
             plus_is_numeric,
             collation_is_symmetric,
+            rows_compare_by_field: dialect.is::<PostgreSqlDialect>(),
         }
     }
 }

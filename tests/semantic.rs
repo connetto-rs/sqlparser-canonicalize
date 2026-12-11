@@ -75,6 +75,7 @@ struct Evidence<'a> {
     patterns: Vec<(&'a Expr, PatternCoercions<'a>)>,
     ranges: Vec<(&'a Expr, RangeCoercions<'a>)>,
     quantified: Vec<(&'a Expr, QuantifiedCoercions<'a>)>,
+    rows: Vec<(&'a Expr, Vec<Option<OperatorCoercions<'a>>>)>,
     calls: Vec<(&'a Expr, CallCoercions<'a>)>,
     call_casts: Vec<(&'a Expr, Coercion<'a>)>,
     casts: Vec<(&'a Expr, bool)>,
@@ -95,6 +96,7 @@ impl<'a> Evidence<'a> {
             patterns: Vec::new(),
             ranges: Vec::new(),
             quantified: Vec::new(),
+            rows: Vec::new(),
             calls: Vec::new(),
             call_casts: Vec::new(),
             casts: Vec::new(),
@@ -437,6 +439,31 @@ impl<'a> Context for Evidence<'a> {
         Ok(None)
     }
 
+    fn row_coercions(
+        &mut self,
+        occurrence: &Expr,
+    ) -> Result<Option<Vec<Option<OperatorCoercions<'a>>>>, CanonicalizeError> {
+        if let Some((_, fields)) = self
+            .rows
+            .iter()
+            .find(|(node, _)| ptr::eq(*node, occurrence))
+        {
+            let mut fields = fields.clone();
+            if let Expr::BinaryOp { op, .. } = occurrence {
+                for field in fields.iter_mut().flatten() {
+                    field.operator = op.clone();
+                }
+            }
+            return Ok(Some(fields));
+        }
+        if self.strict {
+            return Err(CanonicalizeError::Unsupported(
+                "foreign row occurrence".into(),
+            ));
+        }
+        Ok(None)
+    }
+
     fn call_resolution(
         &mut self,
         occurrence: &Expr,
@@ -543,6 +570,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
+        rows: Vec::new(),
         calls: vec![(
             operands(&source).0,
             CallCoercions {
@@ -567,6 +595,7 @@ fn proved_text_comparison_materializes_the_literal_conversion() {
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
+        rows: Vec::new(),
         calls: vec![(
             operands(&catalog).0,
             CallCoercions {
@@ -1735,6 +1764,147 @@ fn proved_row_subquery_comparisons_match_postgresql_deparse() {
     }
 }
 
+/// The row comparison of `expr`, itself or the right operand of a comparison wrapping it.
+fn row_occurrence(expr: &Expr) -> &Expr {
+    fn is_row(expr: &Expr) -> bool {
+        match expr {
+            Expr::Nested(inner) => is_row(inner),
+            Expr::Tuple(_) | Expr::Function(_) => true,
+            _ => false,
+        }
+    }
+    match expr {
+        Expr::Nested(inner) => row_occurrence(inner),
+        Expr::BinaryOp { left, right, .. } if !is_row(left) => row_occurrence(right),
+        _ => expr,
+    }
+}
+
+fn row_proof<'a>(fields: &[Option<Coercion<'a>>]) -> Vec<Option<OperatorCoercions<'a>>> {
+    fields
+        .iter()
+        .map(|field| Some(comparison(field.clone(), None)))
+        .collect()
+}
+
+#[test]
+fn proved_row_comparisons_match_postgresql_deparse() {
+    let text = data_type("TEXT");
+    let to_text = Some(cast(&text));
+    for (declared, fields, deparsed) in [
+        (
+            "(a, b) <> (c, d)",
+            &[None, None][..],
+            "((a <> c) OR (b <> d))",
+        ),
+        ("(a, b) = (c, d)", &[None, None], "((a = c) AND (b = d))"),
+        (
+            "(v, b) = (t, d)",
+            &[to_text.clone(), None],
+            "(((v)::text = t) AND (b = d))",
+        ),
+        (
+            "(v, b) != (t, d)",
+            &[to_text.clone(), None],
+            "(((v)::text <> t) OR (b <> d))",
+        ),
+        (
+            "(a, b, c) = (b, c, d)",
+            &[None, None, None],
+            "((a = b) AND (b = c) AND (c = d))",
+        ),
+        (
+            "ROW(a, b) = ROW(c, d)",
+            &[None, None],
+            "((a = c) AND (b = d))",
+        ),
+        (
+            "ROW(v) = ROW(t)",
+            core::slice::from_ref(&to_text),
+            "((v)::text = t)",
+        ),
+        ("((a, b)) = (c, d)", &[None, None], "((a = c) AND (b = d))"),
+        (
+            "(a = 1) = ((a, b) = (c, d))",
+            &[None, None],
+            "((a = 1) = ((a = c) AND (b = d)))",
+        ),
+        (
+            "i > 0 AND (v, b) = (t, d)",
+            &[to_text.clone(), None],
+            "((i > 0) AND (((v)::text = t) AND (b = d)))",
+        ),
+    ] {
+        let declared = parse(declared);
+        let mut context = Evidence {
+            rows: vec![(row_occurrence(&declared), row_proof(fields))],
+            ..Evidence::empty(&declared)
+        };
+        let declared = normalize(&mut context).unwrap();
+        let deparsed = parse(deparsed);
+        assert_eq!(
+            declared,
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn unproved_row_comparisons_read_field_by_field() {
+    for (declared, deparsed) in [
+        ("(a, b) <> (c, d)", "((a <> c) OR (b <> d))"),
+        (
+            "(a = 1) = ((a, b) = (c, d))",
+            "((a = 1) = ((a = c) AND (b = d)))",
+        ),
+    ] {
+        let declared = parse(declared);
+        let deparsed = parse(deparsed);
+        assert_eq!(
+            normalize(&mut Evidence::empty(&declared)).unwrap(),
+            normalize(&mut Evidence::empty(&deparsed)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn row_comparisons_postgresql_keeps_whole_are_not_split() {
+    for (declared, split) in [
+        ("(a, b) < (c, d)", "((a < c) AND (b < d))"),
+        ("(a, b) = (c, d, e)", "((a = c) AND (b = d))"),
+    ] {
+        let declared = parse(declared);
+        let split = parse(split);
+        assert_ne!(
+            normalize(&mut Evidence::empty(&declared)).unwrap(),
+            normalize(&mut Evidence::empty(&split)).unwrap()
+        );
+    }
+}
+
+/// PostgreSQL refuses to compare rows of zero width, so they have no field-wise spelling.
+#[test]
+fn zero_width_rows_are_compared_as_written() {
+    let declared = parse("ROW() = ROW()");
+    assert_eq!(
+        normalize(&mut Evidence::empty(&declared)).unwrap(),
+        "(row() = row())"
+    );
+}
+
+#[test]
+fn a_row_proof_without_one_comparison_per_field_is_refused() {
+    let declared = parse("(a, b) = (c, d)");
+    let mut context = Evidence {
+        rows: vec![(&declared, row_proof(&[None]))],
+        ..Evidence::empty(&declared)
+    };
+    assert!(matches!(
+        normalize(&mut context),
+        Err(CanonicalizeError::Unsupported(_))
+    ));
+}
+
 /// A strict context lists no call answer, so this renders only when a `ROW(...)` constructor
 /// whose fields a row proof converts is never asked of `call_resolution`.
 #[test]
@@ -2128,6 +2298,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
+        rows: Vec::new(),
         calls: vec![(
             projection(source_query),
             CallCoercions {
@@ -2158,6 +2329,7 @@ fn proved_numeric_comparison_keeps_numeric_conversion_and_scoped_columns() {
         patterns: Vec::new(),
         ranges: Vec::new(),
         quantified: Vec::new(),
+        rows: Vec::new(),
         calls: vec![(
             projection(catalog_query),
             CallCoercions {
