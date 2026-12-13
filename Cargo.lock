@@ -746,7 +746,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#735cd152cf5119709d132512e40de7b8b5c6be29"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#9f7607310fa5d2907c48bd2dfa8af51e3322de58"
 dependencies = [
  "thiserror",
 ]
@@ -778,7 +778,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#118b8c403139f4bc7e2cf6491902c64ab63dfeb5"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#37647c5387343cb541e082c9231ece50836abf56"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
