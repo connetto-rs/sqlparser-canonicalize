@@ -593,126 +593,34 @@ fn render_residual<C: SemanticContext>(
     normalize_expr_inner(residual, depth, tight_parent, &residual_context)
 }
 
-fn builtin_comparison<C: SemanticContext>(
-    expression: &Expr,
-    operator: &BinaryOperator,
-    operand_type: Option<&Type<C::Type>>,
-    evidence: &mut C,
-) -> Result<bool, CanonicalizeError> {
-    let Some(resolution) = evidence.operator_coercions(expression)? else {
-        return Ok(false);
-    };
-    if resolution.left.as_ref().is_some_and(|conversion| {
-        !conversion.steps.is_empty() || Some(&conversion.target) != operand_type
-    }) || resolution.right.as_ref().is_some_and(|conversion| {
-        !conversion.steps.is_empty() || Some(&conversion.target) != operand_type
-    }) {
-        return Ok(false);
-    }
-    Ok(evidence
-        .operator(&resolution.operator)?
-        .is_some_and(|description| {
-            description.builtin.as_ref() == Some(operator)
-                && description.returns == Type::Builtin(BuiltinType::Boolean)
-        }))
-}
-
 fn closed_range<C: SemanticContext>(
     children: &[&Expr],
     semantic: &SemanticFacts<'_, C>,
 ) -> Result<Option<Expr>, CanonicalizeError> {
-    let facts = semantic.facts;
-    for (first_index, first) in children.iter().enumerate() {
-        let Expr::BinaryOp {
-            left: subject,
-            op: first_operator,
-            right: bound,
-        } = first
-        else {
-            continue;
-        };
-        if !matches!(first_operator, BinaryOperator::GtEq | BinaryOperator::LtEq) {
-            continue;
-        }
-        let Some((subject_facts, bound_facts)) = facts.get(subject).zip(facts.get(bound)) else {
-            continue;
-        };
-        if !matches!(subject_facts.base().ty(), Some(Type::Builtin(_)))
-            || subject_facts.base().ty() != bound_facts.base().ty()
-            || bound_facts.base().constant().is_none()
-        {
-            continue;
-        }
-        for (second_index, second) in children.iter().enumerate().skip(first_index + 1) {
-            let Expr::BinaryOp {
-                left,
-                op: second_operator,
-                right,
-            } = second
-            else {
-                continue;
-            };
-            if left != subject
-                || right != bound
-                || !matches!(
-                    (first_operator, second_operator),
-                    (BinaryOperator::GtEq, BinaryOperator::LtEq)
-                        | (BinaryOperator::LtEq, BinaryOperator::GtEq)
-                )
-                || [*first, *second].iter().any(|expression| {
-                    facts.get(expression).is_none_or(|node| {
-                        node.base().may_raise() || node.volatility() == Volatility::Volatile
-                    })
-                })
-            {
-                continue;
-            }
-            let mut evidence = semantic.evidence.borrow_mut();
-            if !builtin_comparison(
-                first,
-                first_operator,
-                subject_facts.base().ty(),
-                &mut **evidence,
-            )? || !builtin_comparison(
-                second,
-                second_operator,
-                subject_facts.base().ty(),
-                &mut **evidence,
-            )? {
-                continue;
-            }
-            let equality = Expr::BinaryOp {
-                left: subject.clone(),
-                op: BinaryOperator::Eq,
-                right: bound.clone(),
-            };
-            if !builtin_comparison(
-                &equality,
-                &BinaryOperator::Eq,
-                subject_facts.base().ty(),
-                &mut **evidence,
-            )? {
-                continue;
-            }
-            let retained = children[..first_index]
+    let Some((first_index, second_index, equality)) = sqlparser_expr_eval::closed_range(
+        children,
+        semantic.facts,
+        &mut **semantic.evidence.borrow_mut(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let retained = children[..first_index]
+        .iter()
+        .map(|child| (*child).clone())
+        .chain(core::iter::once(equality))
+        .chain(
+            children[first_index + 1..]
                 .iter()
-                .map(|child| (*child).clone())
-                .chain(core::iter::once(equality))
-                .chain(
-                    children[first_index + 1..]
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| index + first_index + 1 != second_index)
-                        .map(|(_, child)| (*child).clone()),
-                );
-            return Ok(retained.reduce(|left, right| Expr::BinaryOp {
-                left: Box::new(left),
-                op: BinaryOperator::And,
-                right: Box::new(right),
-            }));
-        }
-    }
-    Ok(None)
+                .enumerate()
+                .filter(|(index, _)| index + first_index + 1 != second_index)
+                .map(|(_, child)| (*child).clone()),
+        );
+    Ok(retained.reduce(|left, right| Expr::BinaryOp {
+        left: Box::new(left),
+        op: BinaryOperator::And,
+        right: Box::new(right),
+    }))
 }
 
 #[cfg_attr(feature = "std", recursive::recursive)]
@@ -747,15 +655,8 @@ fn semantic_settings() -> EvaluationSettings {
 }
 
 fn boolean_outcome_text(outcomes: Outcomes, site: Site) -> Option<&'static str> {
-    match site {
-        Site::Value if outcomes == Outcomes::TRUE => Some("true"),
-        Site::Value if outcomes == Outcomes::FALSE => Some("false"),
-        Site::Filter if !outcomes.truth && !outcomes.is_empty() => Some("false"),
-        Site::Filter if outcomes == Outcomes::TRUE => Some("true"),
-        Site::Check if !outcomes.falsity && !outcomes.is_empty() => Some("true"),
-        Site::Check if outcomes == Outcomes::FALSE => Some("false"),
-        _ => None,
-    }
+    site.decided(outcomes)
+        .map(|value| if value { "true" } else { "false" })
 }
 
 fn semantic_chain<'expression, C: SemanticContext>(
@@ -791,12 +692,7 @@ fn semantic_chain<'expression, C: SemanticContext>(
         return normalize_expr_inner(retained[0].0, depth, tight_parent, context);
     }
     let conjunction = *operator == BinaryOperator::And;
-    let peer_outcomes = match (conjunction, context.site) {
-        (true, Site::Filter) => Outcomes::TRUE,
-        (true, _) => Outcomes::NOT_FALSE,
-        (false, Site::Check) => Outcomes::FALSE,
-        (false, _) => Outcomes::NOT_TRUE,
-    };
+    let peer_outcomes = context.site.peer_outcomes(conjunction);
     let mut occurrences: Vec<_> = retained.iter().map(|(child, _)| *child).collect();
     let deferred_root = supplied_readings.is_some();
     let mut readings = supplied_readings.unwrap_or_else(|| {
@@ -833,15 +729,8 @@ fn semantic_chain<'expression, C: SemanticContext>(
                 readings.read(child, peer_outcomes, &AnsiDialect {}, &(), &mut **evidence)?
             };
             let implied = reading.is_some_and(|reading| {
-                let outcomes = reading.outcomes();
-                !outcomes.is_empty()
-                    && !reading.may_raise()
-                    && match (conjunction, context.site) {
-                        (true, Site::Check) => !outcomes.falsity,
-                        (false, Site::Filter) => !outcomes.truth,
-                        (true, _) => outcomes == Outcomes::TRUE,
-                        (false, _) => outcomes == Outcomes::FALSE,
-                    }
+                !reading.may_raise()
+                    && context.site.decided(reading.outcomes()) == Some(conjunction)
             });
             if implied {
                 candidate = Some(index);
@@ -989,7 +878,7 @@ fn boolean_rewrite<C: SemanticContext>(
     }
     let replacement = match expression {
         Expr::Function(function)
-            if context.site != Site::Value
+            if context.site.null_reads_as().is_some()
                 && is_plain_call(function)
                 && matches!(function.name.0.as_slice(), [part] if part.as_ident().is_some_and(|name| name.quote_style.is_none() && name.value.eq_ignore_ascii_case("coalesce"))) =>
         {
@@ -1012,7 +901,7 @@ fn boolean_rewrite<C: SemanticContext>(
             if fallback_facts.base().may_raise()
                 || fallback_facts.volatility() == Volatility::Volatile
                 || fallback_facts.base().constant()
-                    != Some(&PgValue::Boolean(context.site == Site::Check))
+                    != context.site.null_reads_as().map(PgValue::Boolean).as_ref()
                 || facts.get(operand).and_then(|node| node.base().ty())
                     != Some(&Type::Builtin(BuiltinType::Boolean))
             {
@@ -1035,10 +924,18 @@ fn boolean_rewrite<C: SemanticContext>(
             }
             Some((operand, false))
         }
-        Expr::IsTrue(operand) if context.site == Site::Filter => Some((&**operand, false)),
-        Expr::IsFalse(operand) if context.site == Site::Filter => Some((&**operand, true)),
-        Expr::IsNotFalse(operand) if context.site == Site::Check => Some((&**operand, false)),
-        Expr::IsNotTrue(operand) if context.site == Site::Check => Some((&**operand, true)),
+        Expr::IsTrue(operand) if context.site.null_reads_as() == Some(false) => {
+            Some((&**operand, false))
+        }
+        Expr::IsFalse(operand) if context.site.null_reads_as() == Some(false) => {
+            Some((&**operand, true))
+        }
+        Expr::IsNotFalse(operand) if context.site.null_reads_as() == Some(true) => {
+            Some((&**operand, false))
+        }
+        Expr::IsNotTrue(operand) if context.site.null_reads_as() == Some(true) => {
+            Some((&**operand, true))
+        }
         Expr::BinaryOp { left, op, right }
             if matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) =>
         {
