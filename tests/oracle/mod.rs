@@ -243,11 +243,12 @@ pub fn meaning(expr: &Expr, folding: Folding) -> String {
         Expr::Like {
             negated,
             any,
+            kind,
             expr,
             pattern,
             escape_char,
         } => format!(
-            "(like {negated} {any} {} {} {:?})",
+            "(like {kind} {negated} {any} {} {} {:?})",
             m(expr),
             m(pattern),
             escape_char.as_deref().map(m)

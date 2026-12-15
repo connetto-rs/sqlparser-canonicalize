@@ -123,7 +123,16 @@ const POSTFIX: &[&str] = &[
     "IS UNKNOWN",
     "IS NOT UNKNOWN",
 ];
-const PATTERN_MATCH: &[&str] = &["LIKE", "ILIKE", "SIMILAR TO", "RLIKE", "REGEXP"];
+const PATTERN_MATCH: &[&str] = &[
+    "LIKE",
+    "LIKEC",
+    "LIKE2",
+    "LIKE4",
+    "ILIKE",
+    "SIMILAR TO",
+    "RLIKE",
+    "REGEXP",
+];
 const COMPARISON: &[&str] = &["=", "!=", "<", ">="];
 const QUANTIFIER: &[&str] = &["ANY", "SOME", "ALL"];
 const ATOMS: &[(&str, bool)] = &[

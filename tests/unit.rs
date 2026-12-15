@@ -513,6 +513,28 @@ fn test_normalize_like_with_escape() {
 }
 
 #[test]
+fn oracle_like_kinds_keep_their_operator() {
+    for dialect in [&OracleDialect {} as &dyn Dialect, &GenericDialect {}] {
+        let canonicalizer = Canonicalizer::new(dialect);
+        let normalize = |predicate: &str| {
+            canonicalizer
+                .normalize_sql(&format!("SELECT * FROM t WHERE {predicate}"))
+                .unwrap()
+        };
+        for kind in ["LIKEC", "LIKE2", "LIKE4"] {
+            assert_eq!(
+                normalize(&format!("name {kind} 'a%'")),
+                format!("name {kind} 'a%'")
+            );
+            assert_eq!(
+                normalize(&format!("name NOT {kind} 'a%' ESCAPE '#'")),
+                format!("name NOT {kind} 'a%' ESCAPE '#'")
+            );
+        }
+    }
+}
+
+#[test]
 fn test_normalize_ilike() {
     let dialect = PostgreSqlDialect {};
     let sql = "SELECT * FROM t WHERE name ILIKE 'john%'";
