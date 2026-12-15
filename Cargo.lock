@@ -746,15 +746,16 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#9f7607310fa5d2907c48bd2dfa8af51e3322de58"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#a409fab55adcd8f3ba37889a1c0507a6ef88ad58"
 dependencies = [
+ "sqlstate",
  "thiserror",
 ]
 
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2883117f7c199c8b4dddfc5484337687770dc1ce"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a2bfa08cf46ab28f5b9fbd59cb1b2d2a482865d9"
 dependencies = [
  "log",
  "recursive",
@@ -778,24 +779,39 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#37647c5387343cb541e082c9231ece50836abf56"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#9f2ddd6ee5685d3f4d9e0b0bb10e2802089ec9fe"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
  "rpds",
  "sql-values",
  "sqlparser",
+ "sqlparser-walk",
+]
+
+[[package]]
+name = "sqlparser-walk"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/sqlparser-walk?branch=main#29424188e8bebc2a510acd5919fdbbd725ac428b"
+dependencies = [
+ "sqlparser",
 ]
 
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#2883117f7c199c8b4dddfc5484337687770dc1ce"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a2bfa08cf46ab28f5b9fbd59cb1b2d2a482865d9"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.5",
 ]
+
+[[package]]
+name = "sqlstate"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "858cea190fe7555971c35a5eb336858f1bf962a2bd7ceb8704fb1759b36af2cd"
 
 [[package]]
 name = "stacker"

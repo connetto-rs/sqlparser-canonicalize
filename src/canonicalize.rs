@@ -5,6 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{RefCell, RefMut};
+use core::fmt::Display;
 use core::hash::{Hash, Hasher};
 use sqlparser_expr_eval::CallResolution;
 use sqlparser_expr_eval::{
@@ -20,9 +21,10 @@ use sql_values::postgres::{BuiltinType, ConstExpr, PgValue, ShowType};
 use sqlparser::ast::{
     AccessExpr, Array, ArrayElemTypeDef, BinaryOperator, CastKind, CeilFloorKind, DataType,
     DateTimeField, Distinct, Expr, ExtractSyntax, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgOperator, FunctionArguments, GroupByExpr, Ident, InTarget, Interval, LimitClause,
-    ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectModifiers, SetExpr, Statement,
-    Subscript, TableAlias, TableFactor, TableInheritance, TimezoneInfo, UnaryOperator, Value,
+    FunctionArgOperator, FunctionArguments, GroupByExpr, Ident, InTarget, Interval, LikeKind,
+    LimitClause, ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectModifiers, SetExpr,
+    Statement, Subscript, TableAlias, TableFactor, TableInheritance, TimezoneInfo, UnaryOperator,
+    Value,
 };
 use sqlparser::dialect::{AnsiDialect, Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::keywords::ALL_KEYWORDS;
@@ -1264,6 +1266,7 @@ fn normalize_expr_evaluated<C: SemanticContext>(
     if let Expr::Like {
         negated,
         any,
+        kind: LikeKind::Like,
         expr: subject,
         pattern,
         escape_char: escape,
@@ -1537,11 +1540,12 @@ fn normalize_expr_evaluated<C: SemanticContext>(
         Expr::Like {
             negated,
             any,
+            kind,
             expr,
             pattern,
             escape_char,
         } => {
-            let operator = match_operator(*negated, "LIKE");
+            let operator = match_operator(*negated, kind);
             let escape = escape_char.as_deref();
             pattern_match_text(expr, &operator, *any, pattern, escape, depth, context)?
         }
@@ -2896,7 +2900,7 @@ const fn membership_modifiers(global: bool, negated: bool) -> &'static str {
 }
 
 /// Spells the operator of a pattern match, such as `NOT SIMILAR TO`.
-fn match_operator(negated: bool, operator: &str) -> String {
+fn match_operator(negated: bool, operator: impl Display) -> String {
     if negated {
         format!("NOT {operator}")
     } else {

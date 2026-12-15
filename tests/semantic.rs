@@ -781,6 +781,34 @@ fn proved_pattern_matches_take_the_operators_postgresql_stores() {
 }
 
 #[test]
+fn a_pattern_proof_never_turns_an_oracle_like_kind_into_postgresql_like() {
+    let text = data_type("TEXT");
+    let oracle = sqlparser::dialect::OracleDialect {};
+    for kind in ["LIKEC", "LIKE2", "LIKE4"] {
+        let declared = Parser::new(&oracle)
+            .try_with_sql(&format!("s {kind} 'a%'"))
+            .unwrap()
+            .parse_expr()
+            .unwrap();
+        let proof = PatternCoercions {
+            operator: BinaryOperator::PGLikeMatch,
+            escape_function: None,
+            subject: None,
+            pattern: Some(cast(&text)),
+            escape: None,
+        };
+        let mut context = Evidence {
+            patterns: vec![(&declared, proof)],
+            ..Evidence::empty(&declared)
+        };
+        let canonical = Canonicalizer::new(&oracle)
+            .normalize_with_context(&declared, &mut context, Site::Check)
+            .unwrap();
+        assert_eq!(canonical.text(), format!("s {kind} 'a%'"));
+    }
+}
+
+#[test]
 fn a_proved_pattern_match_nested_in_a_check_keeps_its_grouping() {
     let text = data_type("TEXT");
     let declared = parse("NOT s LIKE 'a%' AND s LIKE 'b%'");
