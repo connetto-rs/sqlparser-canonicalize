@@ -51,7 +51,7 @@ impl Context for Scope {
                 } else {
                     BuiltinType::Boolean
                 })))
-                .with_error(false),
+                .with_raises(sqlparser_expr_eval::Raises::Never),
             })
         } else {
             None

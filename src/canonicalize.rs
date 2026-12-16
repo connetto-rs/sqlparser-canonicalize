@@ -9,8 +9,8 @@ use core::fmt::Display;
 use core::hash::{Hash, Hasher};
 use sqlparser_expr_eval::CallResolution;
 use sqlparser_expr_eval::{
-    CastDescription, CastFunctionArity, ChainReadings, Coercion, CoercionStep, CommonTypeKind,
-    EvalDialect, Evaluation, EvaluationSettings, Guarantees, MembershipCoercions,
+    CastDescription, CastFunctionArity, CastResolution, ChainReadings, Coercion, CoercionStep,
+    CommonTypeKind, EvalDialect, Evaluation, EvaluationSettings, Guarantees, MembershipCoercions,
     MembershipElement, OccurrenceFacts, OperatorCoercions, Outcomes, PatternCoercions,
     QuantifiedCoercions, QuantifiedElements, Type, Volatility, coerce, evaluate_with_facts,
     syntax::unnest,
@@ -2239,7 +2239,7 @@ fn domain_literal_text<D: Dialect + EvalDialect, C: SemanticContext>(
     let Some(target @ Type::Catalog(_)) = evidence.data_type(data_type) else {
         return Ok(None);
     };
-    let Some(conversion) =
+    let CastResolution::Coercion(conversion) =
         evidence.explicit_coercion(&Type::Builtin(BuiltinType::Unknown), &target)?
     else {
         return Ok(None);
@@ -2329,7 +2329,7 @@ fn resolved_written_cast_evaluated_text<D: Dialect + EvalDialect, C: SemanticCon
     let Some(source) = value.ty() else {
         return Ok(None);
     };
-    let Some(conversion) = evidence.explicit_cast(expression, source)? else {
+    let CastResolution::Coercion(conversion) = evidence.explicit_cast(expression, source)? else {
         return Ok(None);
     };
     if conversion.steps.is_empty() && &conversion.target == source {

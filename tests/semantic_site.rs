@@ -9,7 +9,7 @@ use sqlparser::{
 };
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, SemanticContext, Site};
 use sqlparser_expr_eval::{
-    ArrayCoercions, CastDescription, CastFunctionArity, Coercion, CoercionStep,
+    ArrayCoercions, CastDescription, CastFunctionArity, CastResolution, Coercion, CoercionStep,
     MembershipCoercions, MembershipElement, OperatorCoercions, Type,
 };
 use sqlparser_expr_eval::{Callee, Context, Resolved};
@@ -340,7 +340,7 @@ impl Context for CastScope {
             evaluation: sqlparser_expr_eval::Evaluation::unknown(Type::Builtin(
                 self.column_type.unwrap_or(BuiltinType::Uuid),
             ))
-            .with_error(false),
+            .with_raises(sqlparser_expr_eval::Raises::Never),
         }))
     }
 
@@ -382,9 +382,9 @@ impl Context for CastScope {
         &mut self,
         source: &Type<u32>,
         target: &Type<u32>,
-    ) -> Result<Option<Coercion<(), u32>>, Self::Error> {
+    ) -> Result<CastResolution<(), u32>, Self::Error> {
         if self.missing_cast {
-            return Ok(None);
+            return Ok(CastResolution::Missing);
         }
         let steps = match (source, target) {
             (source, target) if source == target => Vec::new(),
@@ -406,7 +406,7 @@ impl Context for CastScope {
                 target: target.clone(),
             }],
         };
-        Ok(Some(Coercion {
+        Ok(CastResolution::Coercion(Coercion {
             target: target.clone(),
             steps,
         }))
@@ -427,12 +427,12 @@ impl Context for CastScope {
         &mut self,
         expression: &Expr,
         source: &Type<u32>,
-    ) -> Result<Option<Coercion<(), u32>>, Self::Error> {
+    ) -> Result<CastResolution<(), u32>, Self::Error> {
         let Expr::Cast { data_type, .. } = expression else {
-            return Ok(None);
+            return Ok(CastResolution::Unresolved);
         };
         let Some(target) = self.data_type(data_type) else {
-            return Ok(None);
+            return Ok(CastResolution::Unresolved);
         };
         self.explicit_coercion(source, &target)
     }
@@ -653,6 +653,21 @@ fn domain_literals_keep_the_base_constant() {
             },
         )
         .is_err()
+    );
+}
+
+#[test]
+fn a_domain_literal_without_a_cast_stays_as_written() {
+    assert_eq!(
+        cast_text(
+            "'abc'::dt",
+            &mut CastScope {
+                missing_cast: true,
+                ..CastScope::default()
+            },
+        )
+        .unwrap(),
+        "CAST('abc' AS dt)",
     );
 }
 

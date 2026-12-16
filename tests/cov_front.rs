@@ -67,7 +67,7 @@ impl Context for Scope {
                         } else {
                             sqlparser_expr_eval::Outcomes::NOT_TRUE
                         },
-                        false,
+                        sqlparser_expr_eval::Raises::Never,
                     )
                 } else {
                     Evaluation::unknown(Some(Type::Builtin(
@@ -77,7 +77,7 @@ impl Context for Scope {
                             BuiltinType::Boolean
                         },
                     )))
-                    .with_error(false)
+                    .with_raises(sqlparser_expr_eval::Raises::Never)
                 },
             })
         } else {
@@ -239,11 +239,15 @@ impl Context for Scope {
         &mut self,
         _: &Expr,
         source: &Type<Infallible>,
-    ) -> Result<Option<sqlparser_expr_eval::Coercion<Infallible, Infallible>>, Self::Error> {
-        Ok(self.identity_cast.then(|| sqlparser_expr_eval::Coercion {
-            target: source.clone(),
-            steps: Vec::new(),
-        }))
+    ) -> Result<sqlparser_expr_eval::CastResolution<Infallible, Infallible>, Self::Error> {
+        Ok(if self.identity_cast {
+            sqlparser_expr_eval::CastResolution::Coercion(sqlparser_expr_eval::Coercion {
+                target: source.clone(),
+                steps: Vec::new(),
+            })
+        } else {
+            sqlparser_expr_eval::CastResolution::Unresolved
+        })
     }
 
     fn quantified_coercions(

@@ -6,8 +6,8 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, SemanticContext, Site};
 use sqlparser_expr_eval::{
-    CallResolution, Callee, Coercion, CoercionStep, CommonType, CommonTypeKind, Context,
-    OperatorCoercions, QuantifiedCoercions, Resolved, Type,
+    CallResolution, Callee, CastResolution, Coercion, CoercionStep, CommonType, CommonTypeKind,
+    Context, OperatorCoercions, QuantifiedCoercions, Resolved, Type,
 };
 
 #[derive(Default)]
@@ -102,15 +102,21 @@ impl Context for Scope {
         &mut self,
         _: &Type<()>,
         _: &Type<()>,
-    ) -> Result<Option<Coercion<(), ()>>, Self::Error> {
-        Ok(self.explicit.clone())
+    ) -> Result<CastResolution<(), ()>, Self::Error> {
+        Ok(self
+            .explicit
+            .clone()
+            .map_or(CastResolution::Unresolved, CastResolution::Coercion))
     }
     fn explicit_cast(
         &mut self,
         expression: &Expr,
         _: &Type<()>,
-    ) -> Result<Option<Coercion<(), ()>>, Self::Error> {
-        Ok(matches!(expression, Expr::Cast { expr, .. } if !matches!(expr.as_ref(), Expr::Value(_))).then(|| self.written.clone()).flatten())
+    ) -> Result<CastResolution<(), ()>, Self::Error> {
+        Ok(matches!(expression, Expr::Cast { expr, .. } if !matches!(expr.as_ref(), Expr::Value(_)))
+            .then(|| self.written.clone())
+            .flatten()
+            .map_or(CastResolution::Unresolved, CastResolution::Coercion))
     }
     fn expression(
         &mut self,

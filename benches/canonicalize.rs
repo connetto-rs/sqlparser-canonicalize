@@ -222,7 +222,7 @@ impl Context for SemanticFixture<'_> {
             return Ok(Some(Resolved {
                 reference: (),
                 evaluation: Evaluation::unknown(Type::Builtin(BuiltinType::Integer))
-                    .with_error(false),
+                    .with_raises(sqlparser_expr_eval::Raises::Never),
             }));
         }
         Ok(self.column_reference(expression)?.map(|_| Resolved {
