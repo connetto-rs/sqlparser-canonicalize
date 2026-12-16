@@ -2525,7 +2525,7 @@ fn collated_operand(expr: &Expr) -> (&Expr, Vec<&ObjectName>) {
 }
 
 fn has_explicit_collation(expression: &Expr) -> bool {
-    sqlparser::ast::visit_expressions(expression, |expression| {
+    sqlparser_walk::walk_expressions(expression, |expression| {
         if matches!(expression, Expr::Collate { .. }) {
             core::ops::ControlFlow::Break(())
         } else {
