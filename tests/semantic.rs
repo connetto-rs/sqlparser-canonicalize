@@ -214,12 +214,14 @@ impl<'a> Context for Evidence<'a> {
         &mut self,
         expression: &Expr,
         _: &Type<Self::Type>,
-    ) -> Result<Option<Coercion<'a>>, Self::Error> {
+    ) -> Result<evaluate::CastResolution<&'a DataType, &'a DataType>, Self::Error> {
         Ok(self
             .explicit_casts
             .iter()
             .find(|(node, _)| ptr::eq(*node, expression))
-            .map(|(_, plan)| plan.clone()))
+            .map_or(evaluate::CastResolution::Unresolved, |(_, plan)| {
+                evaluate::CastResolution::Coercion(plan.clone())
+            }))
     }
 
     fn operator(
@@ -2910,7 +2912,7 @@ fn a_stored_constant_requires_a_proved_value_and_type() {
     for evaluation in [
         evaluate::Evaluation::unknown(None),
         evaluate::Evaluation::unknown(Type::Builtin(BuiltinType::Integer)),
-        evaluate::Evaluation::raising(Type::Builtin(BuiltinType::Integer)),
+        evaluate::Evaluation::raising(Type::Builtin(BuiltinType::Integer), None),
     ] {
         let mut context = Evidence {
             casts: vec![(&written, true)],
