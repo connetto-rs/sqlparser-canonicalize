@@ -5,7 +5,9 @@ use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, Ident};
 use sqlparser::dialect::{AnsiDialect, Dialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
-use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, SemanticContext, Site};
+use sqlparser_canonicalize::{
+    CanonicalizeError, Canonicalizer, EvalDialect, SemanticContext, Site,
+};
 use sqlparser_expr_eval::{
     Callee, CommonType, CommonTypeKind, Context, Evaluation, OperatorCoercions,
     OperatorDescription, Resolved, Type,
@@ -290,9 +292,9 @@ impl SemanticContext for Scope {
 }
 
 /// Renders a predicate with its supplied catalog and dialect.
-fn normalize(
+fn normalize<D: Dialect + EvalDialect>(
     source: &str,
-    dialect: &dyn Dialect,
+    dialect: &D,
     site: Site,
     scope: &mut Scope,
 ) -> Result<String, CanonicalizeError> {

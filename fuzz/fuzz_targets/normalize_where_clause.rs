@@ -9,7 +9,7 @@ use sqlparser::dialect::{
     AnsiDialect, Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
 };
 use sqlparser::parser::Parser;
-use sqlparser_canonicalize::Canonicalizer;
+use sqlparser_canonicalize::{Canonicalizer, EvalDialect};
 
 fn dialect(selector: u8) -> &'static dyn Dialect {
     match selector % 5 {
@@ -31,8 +31,22 @@ fuzz_target!(|data: &[u8]| {
     let parse_dialect = dialect(*parse_selector);
     // The verification dialect is chosen independently, because the public entry point takes
     // it from the caller and nothing forces it to be the one that parsed the expression.
-    let verify_dialect = dialect(*verify_selector);
+    let same_dialect = parse_selector % 5 == verify_selector % 5;
+    match verify_selector % 5 {
+        0 => verify(predicate, parse_dialect, &PostgreSqlDialect {}, same_dialect),
+        1 => verify(predicate, parse_dialect, &MySqlDialect {}, same_dialect),
+        2 => verify(predicate, parse_dialect, &SQLiteDialect {}, same_dialect),
+        3 => verify(predicate, parse_dialect, &GenericDialect {}, same_dialect),
+        _ => verify(predicate, parse_dialect, &AnsiDialect {}, same_dialect),
+    }
+});
 
+fn verify<D: Dialect + EvalDialect>(
+    predicate: &str,
+    parse_dialect: &dyn Dialect,
+    verify_dialect: &D,
+    same_dialect: bool,
+) {
     let statement = format!("SELECT * FROM t WHERE {predicate}");
     let Ok(mut statements) = Parser::parse_sql(parse_dialect, &statement) else {
         return;
@@ -55,8 +69,7 @@ fuzz_target!(|data: &[u8]| {
         .and_then(|mut parser| parser.parse_expr())
         .expect("accepted canonical text must parse as one expression");
     // Parsed and read back by one dialect, the canonical text keeps the input's meaning.
-    if parse_selector % 5 == verify_selector % 5
-        && let Some(input) = select.selection.as_ref()
+    if same_dialect && let Some(input) = select.selection.as_ref()
     {
         let folding = oracle::Folding::of(verify_dialect);
         assert_eq!(
@@ -79,4 +92,4 @@ fuzz_target!(|data: &[u8]| {
             "accepted canonical text must read back as itself"
         );
     }
-});
+}

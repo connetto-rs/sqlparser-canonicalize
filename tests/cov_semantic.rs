@@ -1,4 +1,4 @@
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use sqlparser_canonicalize::Canonicalizer;
 
 #[test]
@@ -116,5 +116,27 @@ fn semantic_subquery_omits_a_proven_true_filter() {
             .unwrap()
             .to_string(),
         "identifier IN (SELECT identifier FROM permitted)"
+    );
+}
+
+#[test]
+fn sqlite_proves_facts_under_its_own_evaluation() {
+    // Only SQLite's evaluation knows that `GLOB` over two non-null operands is never null.
+    let dialect = SQLiteDialect {};
+    let expression = sqlparser::parser::Parser::new(&dialect)
+        .try_with_sql("('abc' GLOB 'a*') IS NULL")
+        .unwrap()
+        .parse_expr()
+        .unwrap();
+    assert_eq!(
+        Canonicalizer::new(&dialect)
+            .normalize_with_context(
+                &expression,
+                &mut LiteralContext,
+                sqlparser_canonicalize::Site::Filter,
+            )
+            .unwrap()
+            .to_string(),
+        "false"
     );
 }
