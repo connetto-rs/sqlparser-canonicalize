@@ -9,7 +9,7 @@ use sqlparser::dialect::{
 };
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
-use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer};
+use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, EvalDialect};
 
 const SEEDS: u64 = 3000;
 
@@ -478,18 +478,20 @@ fn parse(dialect: &dyn Dialect, predicate: &str) -> Option<Expr> {
     matches!(parser.peek_token_ref().token, Token::EOF).then_some(expr)
 }
 
-fn dialects() -> [(&'static str, Box<dyn Dialect>, &'static str); 5] {
-    [
-        ("PostgreSQL", Box::new(PostgreSqlDialect {}), "\"Q\""),
-        ("MySQL", Box::new(MySqlDialect {}), "`Q`"),
-        ("SQLite", Box::new(SQLiteDialect {}), "\"Q\""),
-        ("ANSI", Box::new(AnsiDialect {}), "\"Q\""),
-        ("Generic", Box::new(GenericDialect {}), "\"Q\""),
-    ]
+/// Calls the generic function `check` with each dialect's name, the dialect, and a quoted name
+/// in that dialect's delimiters.
+macro_rules! for_each_dialect {
+    ($check:ident) => {
+        $check("PostgreSQL", &PostgreSqlDialect {}, "\"Q\"");
+        $check("MySQL", &MySqlDialect {}, "`Q`");
+        $check("SQLite", &SQLiteDialect {}, "\"Q\"");
+        $check("ANSI", &AnsiDialect {}, "\"Q\"");
+        $check("Generic", &GenericDialect {}, "\"Q\"");
+    };
 }
 
-fn canonicalize(
-    canonicalizer: &Canonicalizer<'_>,
+fn canonicalize<D: Dialect + EvalDialect>(
+    canonicalizer: &Canonicalizer<'_, D>,
     predicate: &str,
 ) -> Result<String, CanonicalizeError> {
     canonicalizer.normalize_sql(&format!("SELECT * FROM t WHERE {predicate}"))
@@ -497,8 +499,7 @@ fn canonicalize(
 
 #[test]
 fn canonical_text_means_what_the_input_means() {
-    for (name, dialect, quoted) in dialects() {
-        let dialect = dialect.as_ref();
+    fn check<D: Dialect + EvalDialect>(name: &str, dialect: &D, quoted: &'static str) {
         let canonicalizer = Canonicalizer::new(dialect);
         let folding = Folding::of(dialect);
         for seed in 0..SEEDS {
@@ -519,26 +520,27 @@ fn canonical_text_means_what_the_input_means() {
             );
         }
     }
+    for_each_dialect!(check);
 }
 
 #[test]
 fn equivalent_spellings_agree() {
-    let reference = Spelling {
-        parenthesize_every_operand: true,
-        ..Spelling::default()
-    };
-    for (name, dialect, quoted) in dialects() {
-        let dialect = dialect.as_ref();
+    fn check<D: Dialect + EvalDialect>(name: &str, dialect: &D, quoted: &'static str) {
+        let reference = Spelling {
+            parenthesize_every_operand: true,
+            ..Spelling::default()
+        };
+        let erased: &dyn Dialect = dialect;
         let canonicalizer = Canonicalizer::new(dialect);
         let folding = Folding::of(dialect);
         let variant = Spelling {
             parenthesize_every_operand: true,
-            flip_name_case: !dialect.is::<GenericDialect>(),
+            flip_name_case: !erased.is::<GenericDialect>(),
             flip_keyword_case: true,
             swap_symmetric_operands: true,
             swap_comparison_operands: Folding::of(dialect).collation_is_symmetric,
-            double_colon_cast: dialect.is::<PostgreSqlDialect>(),
-            flip_table_case: !dialect.is::<MySqlDialect>() && !dialect.is::<GenericDialect>(),
+            double_colon_cast: erased.is::<PostgreSqlDialect>(),
+            flip_table_case: !erased.is::<MySqlDialect>() && !erased.is::<GenericDialect>(),
             true_filter_synonym: Folding::of(dialect).true_is_reserved,
             inheritance_synonyms: dialect.supports_table_inheritance_markers(),
             mirror_comparisons: Folding::of(dialect).collation_is_symmetric,
@@ -567,4 +569,5 @@ fn equivalent_spellings_agree() {
             );
         }
     }
+    for_each_dialect!(check);
 }

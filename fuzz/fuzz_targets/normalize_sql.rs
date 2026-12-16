@@ -1,12 +1,14 @@
 #![no_main]
 
+use std::borrow::Cow;
+
 use libfuzzer_sys::fuzz_target;
 use sqlparser::dialect::{
     AnsiDialect, Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
 };
-use sqlparser_canonicalize::{Canonicalizer, hash_canonical};
+use sqlparser_canonicalize::{Canonicalizer, EvalDialect, hash_canonical};
 
-fn exercise(sql: &str, dialect: &dyn Dialect) {
+fn exercise<D: Dialect + EvalDialect>(sql: &str, dialect: &D) {
     let Ok(canonical) = Canonicalizer::new(dialect).normalize_sql(sql) else {
         return;
     };
@@ -27,16 +29,16 @@ fuzz_target!(|data: &[u8]| {
     let Ok(sql) = core::str::from_utf8(bytes) else {
         return;
     };
-    let dialect: &dyn Dialect = match selector % 5 {
-        0 => &PostgreSqlDialect {},
-        1 => &MySqlDialect {},
-        2 => &SQLiteDialect {},
-        3 => &GenericDialect {},
-        _ => &AnsiDialect {},
-    };
-    if (selector / 5) % 2 == 0 {
-        exercise(sql, dialect);
+    let sql = if (selector / 5) % 2 == 0 {
+        Cow::Borrowed(sql)
     } else {
-        exercise(&format!("SELECT * FROM t WHERE {sql}"), dialect);
+        Cow::Owned(format!("SELECT * FROM t WHERE {sql}"))
+    };
+    match selector % 5 {
+        0 => exercise(&sql, &PostgreSqlDialect {}),
+        1 => exercise(&sql, &MySqlDialect {}),
+        2 => exercise(&sql, &SQLiteDialect {}),
+        3 => exercise(&sql, &GenericDialect {}),
+        _ => exercise(&sql, &AnsiDialect {}),
     }
 });
