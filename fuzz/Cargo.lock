@@ -224,6 +224,7 @@ dependencies = [
  "sql-values",
  "sqlparser",
  "sqlparser-expr-eval",
+ "sqlparser-walk",
  "thiserror",
 ]
 
@@ -248,6 +249,14 @@ dependencies = [
  "sqlparser",
  "sqlparser-walk",
  "sqlstate",
+]
+
+[[package]]
+name = "sqlparser-walk"
+version = "0.1.0"
+source = "git+https://github.com/connetto-rs/sqlparser-walk?branch=main#29424188e8bebc2a510acd5919fdbbd725ac428b"
+dependencies = [
+ "sqlparser",
 ]
 
 [[package]]
