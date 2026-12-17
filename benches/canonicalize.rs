@@ -365,20 +365,19 @@ impl SemanticContext for SemanticFixture<'_> {
 
 fn semantic(criterion: &mut Criterion) {
     let dialect = PostgreSqlDialect {};
-    let canonicalizer = Canonicalizer::new(&dialect);
     let mut group = criterion.benchmark_group("semantic");
     for (name, sql) in SEMANTIC_CORPUS {
         let expression = where_expr(sql);
         let mut context = SemanticFixture { root: &expression };
         group.bench_function(*name, |benchmark| {
             benchmark.iter(|| {
-                let canonical = canonicalizer
-                    .normalize_with_context(
-                        black_box(&expression),
-                        black_box(&mut context),
-                        Site::Filter,
-                    )
-                    .unwrap();
+                let canonical = Canonicalizer::normalize_with_context(
+                    &dialect,
+                    black_box(&expression),
+                    black_box(&mut context),
+                    Site::Filter,
+                )
+                .unwrap();
                 black_box(canonical.hash())
             });
         });

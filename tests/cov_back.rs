@@ -184,8 +184,7 @@ fn normalize(source: &str, scope: &mut Scope) -> Result<String, CanonicalizeErro
         .try_with_sql(source)
         .and_then(|mut parser| parser.parse_expr())
         .map_err(|error| CanonicalizeError::Parse(error.to_string()))?;
-    Canonicalizer::new(&PostgreSqlDialect {})
-        .normalize_with_context(&expression, scope, Site::Value)
+    Canonicalizer::normalize_with_context(&PostgreSqlDialect {}, &expression, scope, Site::Value)
         .map(|result| result.text().to_owned())
 }
 
@@ -424,7 +423,8 @@ fn converted_collation_chain_obeys_expression_depth_limit() {
         ..Scope::default()
     };
     assert!(matches!(
-        Canonicalizer::new(&PostgreSqlDialect {}).normalize_with_context(
+        Canonicalizer::normalize_with_context(
+            &PostgreSqlDialect {},
             &expression,
             &mut scope,
             Site::Value
@@ -444,7 +444,8 @@ fn typed_constant_label_counts_toward_expression_depth() {
         expression = Expr::Nested(Box::new(expression));
     }
     assert!(matches!(
-        Canonicalizer::new(&PostgreSqlDialect {}).normalize_with_context(
+        Canonicalizer::normalize_with_context(
+            &PostgreSqlDialect {},
             &expression,
             &mut Scope::default(),
             Site::Value
@@ -714,7 +715,8 @@ fn array_element_conversion_propagates_depth_errors() {
         ..Scope::default()
     };
     assert!(matches!(
-        Canonicalizer::new(&PostgreSqlDialect {}).normalize_with_context(
+        Canonicalizer::normalize_with_context(
+            &PostgreSqlDialect {},
             &expression,
             &mut scope,
             Site::Value
