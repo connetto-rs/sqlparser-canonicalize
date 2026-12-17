@@ -49,6 +49,7 @@ enum Rendering<'a, C: SemanticContext> {
     SchemaFree,
     Replay,
     Semantic {
+        dialect: &'a dyn EvalDialect<C>,
         evidence: &'a RefCell<&'a mut C>,
         facts: Option<&'a OccurrenceFacts<'a, C::Type, C::Cast>>,
     },
@@ -63,12 +64,13 @@ impl<C: SemanticContext> Clone for Rendering<'_, C> {
 }
 
 struct SemanticFacts<'a, C: SemanticContext> {
+    dialect: &'a dyn EvalDialect<C>,
     facts: &'a OccurrenceFacts<'a, C::Type, C::Cast>,
     evidence: &'a RefCell<&'a mut C>,
 }
 
-struct RenderContext<'a, D, C: SemanticContext> {
-    canonicalizer: &'a Canonicalizer<'a, D>,
+struct RenderContext<'a, C: SemanticContext> {
+    canonicalizer: &'a Canonicalizer<'a>,
     rendering: Rendering<'a, C>,
     site: Site,
     /// Whether the expression sits in a subquery's projection, the one place a call may take the
@@ -76,7 +78,7 @@ struct RenderContext<'a, D, C: SemanticContext> {
     in_projection: bool,
 }
 
-impl<'a, D, C: SemanticContext> RenderContext<'a, D, C> {
+impl<'a, C: SemanticContext> RenderContext<'a, C> {
     const fn is_semantic(&self) -> bool {
         !matches!(self.rendering, Rendering::SchemaFree)
     }
@@ -91,9 +93,14 @@ impl<'a, D, C: SemanticContext> RenderContext<'a, D, C> {
     fn semantic_facts(&self) -> Option<SemanticFacts<'a, C>> {
         match self.rendering {
             Rendering::Semantic {
+                dialect,
                 evidence,
                 facts: Some(facts),
-            } => Some(SemanticFacts { facts, evidence }),
+            } => Some(SemanticFacts {
+                dialect,
+                facts,
+                evidence,
+            }),
             _ => None,
         }
     }
@@ -103,13 +110,19 @@ impl<'a, D, C: SemanticContext> RenderContext<'a, D, C> {
     }
 }
 
-impl<D: Dialect + EvalDialect> Canonicalizer<'_, D> {
+/// A dialect that parses the SQL a [`SemanticContext`] `C` resolves and evaluates it under that
+/// context.
+pub trait CanonicalDialect<C: SemanticContext>: Dialect + EvalDialect<C> {}
+
+impl<C: SemanticContext, D: Dialect + EvalDialect<C>> CanonicalDialect<C> for D {}
+
+impl Canonicalizer<'_> {
     /// Parses one `SELECT` and returns canonical text for its `WHERE` clause.
     ///
     /// The canonical text is verified to survive being read back as itself, so a predicate
     /// whose canonical form would read as something else is rejected instead of hashed.
     pub fn normalize_sql(&self, sql: &str) -> Result<String, CanonicalizeError> {
-        let context = RenderContext::<D, SchemaFree> {
+        let context = RenderContext::<SchemaFree> {
             canonicalizer: self,
             rendering: Rendering::SchemaFree,
             in_projection: false,
@@ -128,7 +141,7 @@ impl<D: Dialect + EvalDialect> Canonicalizer<'_, D> {
         &self,
         where_expr: Option<&Expr>,
     ) -> Result<String, CanonicalizeError> {
-        let context = RenderContext::<D, SchemaFree> {
+        let context = RenderContext::<SchemaFree> {
             canonicalizer: self,
             rendering: Rendering::SchemaFree,
             in_projection: false,
@@ -141,17 +154,20 @@ impl<D: Dialect + EvalDialect> Canonicalizer<'_, D> {
     /// Renders an expression using authorized original-occurrence rewrites without reordering
     /// operations other than a proved `IN` list resolution.
     ///
-    /// The expression must use this canonicalizer's dialect and execute in the provider's proved scope.
-    /// Constants use `DateStyle` `ISO`, `TimeZone` `UTC` and `IntervalStyle` `postgres`.
+    /// `dialect` parsed the expression, folds its names, evaluates it and reads the canonical
+    /// text back. The expression must execute in the provider's proved scope. Constants use
+    /// `DateStyle` `ISO`, `TimeZone` `UTC` and `IntervalStyle` `postgres`.
     ///
     /// # Errors
     /// Returns provider errors or refuses unsupported or non-round-trippable syntax.
     pub fn normalize_with_context<C: SemanticContext>(
-        &self,
+        dialect: &dyn CanonicalDialect<C>,
         expression: &Expr,
         evidence: &mut C,
         site: Site,
     ) -> Result<CanonicalExpression, CanonicalizeError> {
+        let canonicalizer = Canonicalizer::new(dialect);
+        let dialect: &dyn EvalDialect<C> = dialect;
         let collected = if matches!(
             expression,
             Expr::BinaryOp {
@@ -161,8 +177,7 @@ impl<D: Dialect + EvalDialect> Canonicalizer<'_, D> {
         ) {
             ChainReadings::collect(
                 expression,
-                self.dialect,
-                &D::Options::default(),
+                dialect,
                 evidence,
                 &Guarantees::new(),
                 semantic_settings(),
@@ -175,8 +190,7 @@ impl<D: Dialect + EvalDialect> Canonicalizer<'_, D> {
         } else {
             Some(evaluate_with_facts(
                 expression,
-                self.dialect,
-                &D::Options::default(),
+                dialect,
                 evidence,
                 &Guarantees::new(),
                 semantic_settings(),
@@ -185,8 +199,9 @@ impl<D: Dialect + EvalDialect> Canonicalizer<'_, D> {
         let (occurrences, readings) = collected.unzip();
         let evidence = RefCell::new(evidence);
         let context = RenderContext {
-            canonicalizer: self,
+            canonicalizer: &canonicalizer,
             rendering: Rendering::Semantic {
+                dialect,
                 evidence: &evidence,
                 facts: occurrences
                     .as_ref()
@@ -220,9 +235,9 @@ impl<D: Dialect + EvalDialect> Canonicalizer<'_, D> {
     }
 }
 
-fn normalize_sql_inner<D: Dialect + EvalDialect, C: SemanticContext>(
+fn normalize_sql_inner<C: SemanticContext>(
     sql: &str,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     if sql.len() > MAX_SQL_LEN {
         return Err(CanonicalizeError::InputTooLong { limit: MAX_SQL_LEN });
@@ -240,9 +255,9 @@ fn normalize_sql_inner<D: Dialect + EvalDialect, C: SemanticContext>(
     normalize_where_clause_inner(where_expr, context)
 }
 
-fn normalize_where_clause_inner<D: Dialect + EvalDialect, C: SemanticContext>(
+fn normalize_where_clause_inner<C: SemanticContext>(
     where_expr: Option<&Expr>,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     match where_expr {
         Some(expr) => normalize_expr_inner(expr, 0, false, context),
@@ -275,9 +290,9 @@ fn normalize_where_clause_inner<D: Dialect + EvalDialect, C: SemanticContext>(
 /// Canonical text is a hash key, so text that reads back as a different predicate would
 /// give two distinct predicates one hash. An expression re-read checks the whole rendering
 /// because a statement around it adds only scaffolding no caller sent.
-fn confirm_reads_back_as_itself<D: Dialect + EvalDialect, C: SemanticContext>(
+fn confirm_reads_back_as_itself<C: SemanticContext>(
     canonical: String,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     if read_back(&canonical, context).is_some_and(|again| again == canonical) {
         Ok(canonical)
@@ -287,9 +302,9 @@ fn confirm_reads_back_as_itself<D: Dialect + EvalDialect, C: SemanticContext>(
 }
 
 /// Reads `canonical` back as one complete expression and returns its normalised text.
-fn read_back<D: Dialect + EvalDialect, C: SemanticContext>(
+fn read_back<C: SemanticContext>(
     canonical: &str,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Option<String> {
     let mut parser = Parser::new(context.canonicalizer.dialect)
         .try_with_sql(canonical)
@@ -535,18 +550,17 @@ const fn limit_clause_name(limit: Option<&LimitClause>) -> &'static str {
     }
 }
 
-fn render_residual<D: Dialect + EvalDialect, C: SemanticContext>(
+fn render_residual<C: SemanticContext>(
     residual: &Expr,
     depth: usize,
     tight_parent: bool,
-    context: &RenderContext<'_, D, C>,
-    evidence: &RefCell<&mut C>,
+    context: &RenderContext<'_, C>,
+    semantic: &SemanticFacts<'_, C>,
 ) -> Result<String, CanonicalizeError> {
-    let mut evidence = evidence.borrow_mut();
+    let mut evidence = semantic.evidence.borrow_mut();
     let residual_facts = evaluate_with_facts(
         residual,
-        context.canonicalizer.dialect,
-        &D::Options::default(),
+        semantic.dialect,
         &mut **evidence,
         &Guarantees::new(),
         semantic_settings(),
@@ -555,6 +569,7 @@ fn render_residual<D: Dialect + EvalDialect, C: SemanticContext>(
     let residual_context = RenderContext {
         canonicalizer: context.canonicalizer,
         rendering: Rendering::Semantic {
+            dialect: semantic.dialect,
             evidence: &residual_evidence,
             facts: Some(residual_facts.occurrences()),
         },
@@ -630,12 +645,12 @@ fn boolean_outcome_text(outcomes: Outcomes, site: Site) -> Option<&'static str> 
         .map(|value| if value { "true" } else { "false" })
 }
 
-fn semantic_chain<'expression, D: Dialect + EvalDialect, C: SemanticContext>(
+fn semantic_chain<'expression, C: SemanticContext>(
     expression: &'expression Expr,
     operator: &BinaryOperator,
     depth: usize,
     tight_parent: bool,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
     supplied_readings: Option<ChainReadings<'expression, C::Reference, C::Type>>,
     semantic: &SemanticFacts<'_, C>,
 ) -> Result<String, CanonicalizeError> {
@@ -644,7 +659,7 @@ fn semantic_chain<'expression, D: Dialect + EvalDialect, C: SemanticContext>(
     if *operator == BinaryOperator::And
         && let Some(residual) = closed_range(&children, semantic)?
     {
-        return render_residual(&residual, depth, tight_parent, context, semantic.evidence);
+        return render_residual(&residual, depth, tight_parent, context, semantic);
     }
     let mut retained: Vec<(&Expr, String)> = Vec::with_capacity(children.len());
     let mut deduplicated = false;
@@ -688,13 +703,7 @@ fn semantic_chain<'expression, D: Dialect + EvalDialect, C: SemanticContext>(
             }) {
                 continue;
             }
-            let reading = readings.read(
-                child,
-                peer_outcomes,
-                context.canonicalizer.dialect,
-                &D::Options::default(),
-                &mut **evidence,
-            )?;
+            let reading = readings.read(child, peer_outcomes, semantic.dialect, &mut **evidence)?;
             let implied = reading.is_some_and(|reading| {
                 !reading.may_raise()
                     && context.site.decided(reading.outcomes()) == Some(conjunction)
@@ -724,11 +733,7 @@ fn semantic_chain<'expression, D: Dialect + EvalDialect, C: SemanticContext>(
         })
     {
         let original = if !changed && deferred_root {
-            readings.original_fact(
-                context.canonicalizer.dialect,
-                &D::Options::default(),
-                &mut **evidence,
-            )?
+            readings.original_fact(semantic.dialect, &mut **evidence)?
         } else {
             None
         };
@@ -736,11 +741,7 @@ fn semantic_chain<'expression, D: Dialect + EvalDialect, C: SemanticContext>(
         let value = if let Some(original) = &original {
             original.base()
         } else {
-            refreshed = readings.evaluate(
-                context.canonicalizer.dialect,
-                &D::Options::default(),
-                &mut **evidence,
-            )?;
+            refreshed = readings.evaluate(semantic.dialect, &mut **evidence)?;
             &refreshed
         };
         if !value.may_raise()
@@ -783,11 +784,11 @@ fn semantic_chain<'expression, D: Dialect + EvalDialect, C: SemanticContext>(
     Ok(text)
 }
 
-fn boolean_rewrite<D: Dialect + EvalDialect, C: SemanticContext>(
+fn boolean_rewrite<C: SemanticContext>(
     expression: &Expr,
     depth: usize,
     tight_parent: bool,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let Some(semantic) = context.semantic_facts() else {
         return Ok(None);
@@ -972,10 +973,10 @@ fn boolean_rewrite<D: Dialect + EvalDialect, C: SemanticContext>(
     }))
 }
 
-fn with_expression_facts<D: Dialect + EvalDialect, C: SemanticContext, Output>(
+fn with_expression_facts<C: SemanticContext, Output>(
     expression: &Expr,
-    context: &RenderContext<'_, D, C>,
-    render: impl FnOnce(&RenderContext<'_, D, C>) -> Result<Output, CanonicalizeError>,
+    context: &RenderContext<'_, C>,
+    render: impl FnOnce(&RenderContext<'_, C>) -> Result<Output, CanonicalizeError>,
 ) -> Result<Output, CanonicalizeError> {
     let Some(semantic) = context.semantic_facts() else {
         return render(context);
@@ -987,8 +988,7 @@ fn with_expression_facts<D: Dialect + EvalDialect, C: SemanticContext, Output>(
     let mut evidence = semantic.evidence.borrow_mut();
     let facts = evaluate_with_facts(
         expression,
-        context.canonicalizer.dialect,
-        &D::Options::default(),
+        semantic.dialect,
         &mut **evidence,
         &Guarantees::new(),
         semantic_settings(),
@@ -997,6 +997,7 @@ fn with_expression_facts<D: Dialect + EvalDialect, C: SemanticContext, Output>(
     render(&RenderContext {
         canonicalizer: context.canonicalizer,
         rendering: Rendering::Semantic {
+            dialect: semantic.dialect,
             evidence: &scoped_evidence,
             facts: Some(facts.occurrences()),
         },
@@ -1008,11 +1009,11 @@ fn with_expression_facts<D: Dialect + EvalDialect, C: SemanticContext, Output>(
 /// Spells `expr` canonically. Every recursion of the renderer passes through here, so with `std`
 /// this is where the stack grows when deep nesting would otherwise exhaust it.
 #[cfg_attr(feature = "std", recursive::recursive)]
-fn normalize_expr_inner<D: Dialect + EvalDialect, C: SemanticContext>(
+fn normalize_expr_inner<C: SemanticContext>(
     expr: &Expr,
     depth: usize,
     tight_parent: bool,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     if depth > MAX_EXPR_DEPTH {
         return Err(CanonicalizeError::TooDeep {
@@ -1024,11 +1025,11 @@ fn normalize_expr_inner<D: Dialect + EvalDialect, C: SemanticContext>(
     })
 }
 
-fn normalize_expr_evaluated<D: Dialect + EvalDialect, C: SemanticContext>(
+fn normalize_expr_evaluated<C: SemanticContext>(
     expr: &Expr,
     depth: usize,
     tight_parent: bool,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     if let Some(text) = domain_literal_text(expr, depth, context)? {
         return Ok(text);
@@ -1880,10 +1881,10 @@ fn normalize_expr_evaluated<D: Dialect + EvalDialect, C: SemanticContext>(
 
 /// Spells `=` or `<>` between two row constructors of one width as the parser reads it, the `AND`
 /// or `OR` of one comparison per field pair in written order, each under its proved conversions.
-fn row_comparison_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn row_comparison_text<C: SemanticContext>(
     occurrence: &Expr,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let Expr::BinaryOp {
         left,
@@ -1942,13 +1943,13 @@ fn row_comparison_text<D: Dialect + EvalDialect, C: SemanticContext>(
 
 /// Spells `(left operator right)` under the proved conversions, or as written when a conversion
 /// has no spelling.
-fn binary_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn binary_text<C: SemanticContext>(
     left: &Expr,
     operator: &str,
     right: &Expr,
     coercions: Option<&OperatorCoercions<C::Operator, C::Cast, C::Type>>,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     match comparison_text(left, operator, right, coercions, depth, context)? {
         Some(text) => Ok(text),
@@ -1961,13 +1962,13 @@ fn binary_text<D: Dialect + EvalDialect, C: SemanticContext>(
 }
 
 /// Spells `(left operator right)` with each operand under its proved conversion.
-fn comparison_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn comparison_text<C: SemanticContext>(
     left: &Expr,
     operator: &str,
     right: &Expr,
     coercions: Option<&OperatorCoercions<C::Operator, C::Cast, C::Type>>,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let left = spelled!(coerced_operand_text(
         left,
@@ -1993,26 +1994,26 @@ fn comparison_text<D: Dialect + EvalDialect, C: SemanticContext>(
 ///
 /// A conversion goes under the operand's `COLLATE` clauses. Only collatable built-in targets retain them. Catalog targets with an explicit collation refuse the conversion spelling.
 /// Explicit plans spell the written cast's target without implicit conversion checks.
-fn coerced_operand_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn coerced_operand_text<C: SemanticContext>(
     expr: &Expr,
     conversion: Option<&Coercion<C::Cast, C::Type>>,
     explicit: bool,
     tight: bool,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     with_expression_facts(collated_operand(expr).0, context, |context| {
         coerced_operand_evaluated_text(expr, conversion, explicit, tight, depth, context)
     })
 }
 
-fn coerced_operand_evaluated_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn coerced_operand_evaluated_text<C: SemanticContext>(
     expr: &Expr,
     conversion: Option<&Coercion<C::Cast, C::Type>>,
     explicit: bool,
     tight: bool,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let Some(conversion) = conversion else {
         return normalize_expr_inner(expr, depth + 1, tight, context).map(Some);
@@ -2142,19 +2143,19 @@ fn coerced_operand_evaluated_text<D: Dialect + EvalDialect, C: SemanticContext>(
 }
 
 /// Returns a cast target when the whole conversion and its array element plans are spellable.
-fn conversion_type_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn conversion_type_text<C: SemanticContext>(
     conversion: &Coercion<C::Cast, C::Type>,
     explicit: bool,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     conversion_steps_type_text(&conversion.target, &conversion.steps, explicit, context)
 }
 
-fn conversion_steps_type_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn conversion_steps_type_text<C: SemanticContext>(
     target: &Type<C::Type>,
     mut steps: &[CoercionStep<C::Cast, C::Type>],
     explicit: bool,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let mut evidence = context
         .evidence()
@@ -2201,10 +2202,10 @@ fn conversion_steps_type_text<D: Dialect + EvalDialect, C: SemanticContext>(
 }
 
 /// Reads the original operand's collected evaluation.
-fn evaluate_operand<D: Dialect + EvalDialect, C: SemanticContext>(
+fn evaluate_operand<C: SemanticContext>(
     operand: &Expr,
     _evidence: &mut C,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Evaluation<C::Type>, CanonicalizeError> {
     Ok(context
         .facts()
@@ -2212,10 +2213,10 @@ fn evaluate_operand<D: Dialect + EvalDialect, C: SemanticContext>(
         .map_or_else(|| Evaluation::unknown(None), |facts| facts.base().clone()))
 }
 
-fn domain_literal_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn domain_literal_text<C: SemanticContext>(
     expression: &Expr,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let (literal, data_type) = match expression {
         Expr::Cast {
@@ -2300,26 +2301,26 @@ fn domain_literal_text<D: Dialect + EvalDialect, C: SemanticContext>(
 }
 
 /// Spells identity casts and constant inputs to same-type modifier functions.
-fn resolved_written_cast_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn resolved_written_cast_text<C: SemanticContext>(
     expression: &Expr,
     operand: &Expr,
     data_type: &DataType,
     depth: usize,
     tight: bool,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     with_expression_facts(unnest(operand), context, |context| {
         resolved_written_cast_evaluated_text(expression, operand, data_type, depth, tight, context)
     })
 }
 
-fn resolved_written_cast_evaluated_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn resolved_written_cast_evaluated_text<C: SemanticContext>(
     expression: &Expr,
     operand: &Expr,
     data_type: &DataType,
     depth: usize,
     tight: bool,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let Some(mut evidence) = context.evidence() else {
         return Ok(None);
@@ -2372,12 +2373,12 @@ fn coerced_constant<C: SemanticContext>(
     )
 }
 
-fn evaluated_constant_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn evaluated_constant_text<C: SemanticContext>(
     evaluation: &Evaluation<C::Type>,
     evidence: &C,
     depth: usize,
     show_type: ShowType,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let Some(Type::Builtin(target)) = evaluation.ty() else {
         return Ok(None);
@@ -2413,10 +2414,7 @@ fn evaluated_constant_text<D: Dialect + EvalDialect, C: SemanticContext>(
 /// the constant the server stores. That is a typed string, an interval or a plain call with one
 /// unnamed argument over a literal, or a `CAST` or `::` without `FORMAT` over a literal or over
 /// another such cast, under any parentheses.
-fn is_literal_cast<D: Dialect + EvalDialect, C: SemanticContext>(
-    mut expr: &Expr,
-    context: &RenderContext<'_, D, C>,
-) -> bool {
+fn is_literal_cast<C: SemanticContext>(mut expr: &Expr, context: &RenderContext<'_, C>) -> bool {
     // A loop, because a tree built in code can nest deeper than the stack allows.
     loop {
         match expr {
@@ -2484,11 +2482,7 @@ fn has_explicit_collation(expression: &Expr) -> bool {
     .is_break()
 }
 
-fn array_constructor_text<
-    'expression,
-    D: Dialect + EvalDialect,
-    C: SemanticContext + 'expression,
->(
+fn array_constructor_text<'expression, C: SemanticContext + 'expression>(
     elements: impl Iterator<
         Item = (
             &'expression Expr,
@@ -2499,7 +2493,7 @@ fn array_constructor_text<
     pushed_cast: bool,
     named: bool,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let scalar_elements = || {
         let Some(evidence) = context.evidence() else {
@@ -2641,13 +2635,13 @@ fn array_constructor_text<
 
 /// Spells an `IN` list as the proved array comparison and element comparisons it resolves to,
 /// and reports whether the text encloses itself.
-fn membership_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn membership_text<C: SemanticContext>(
     subject: &Expr,
     list: &[Expr],
     negated: bool,
     membership: &MembershipCoercions<C::Operator, C::Cast, C::Type>,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<(String, bool)>, CanonicalizeError> {
     let inconsistent = |reason: &str| CanonicalizeError::Unsupported(reason.to_string());
     if membership.elements.len() != list.len() {
@@ -2741,11 +2735,11 @@ struct PatternShape<'e> {
 
 /// Spells a proved pattern match as `(subject operator pattern)`, with the pattern wrapped in
 /// the escape function where PostgreSQL wraps it.
-fn pattern_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn pattern_text<C: SemanticContext>(
     shape: &PatternShape<'_>,
     coercions: &PatternCoercions<C::Operator, C::Function, C::Cast, C::Type>,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let subject = spelled!(coerced_operand_text(
         shape.subject,
@@ -2797,13 +2791,13 @@ enum OperandOrder {
 
 /// Spells `left operator right` in parentheses, so it reads back whole wherever it is nested,
 /// with the operands in sorted order where `order` allows it.
-fn infix_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn infix_text<C: SemanticContext>(
     left: &Expr,
     operator: &'static str,
     right: &Expr,
     order: OperandOrder,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     // Where the left operand's collation wins, as in SQLite, two operands may only swap when
     // one of them is a literal, which has no collation of its own.
@@ -2832,11 +2826,11 @@ fn infix_text<D: Dialect + EvalDialect, C: SemanticContext>(
 }
 
 /// Spells `operand suffix` for a postfix test such as `IS NULL`.
-fn postfix_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn postfix_text<C: SemanticContext>(
     operand: &Expr,
     suffix: &str,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let operand = normalize_expr_inner(operand, depth + 1, true, context)?;
     Ok(format!("{operand} {suffix}"))
@@ -2863,14 +2857,14 @@ fn match_operator(negated: bool, operator: impl Display) -> String {
 
 /// Spells `subject operator pattern`, with `ANY` before a pattern list and `ESCAPE` after the
 /// pattern when the match has them.
-fn pattern_match_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn pattern_match_text<C: SemanticContext>(
     subject: &Expr,
     operator: &str,
     any: bool,
     pattern: &Expr,
     escape: Option<&Expr>,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let subject = normalize_expr_inner(subject, depth + 1, true, context)?;
     let pattern = if any {
@@ -2890,14 +2884,14 @@ fn pattern_match_text<D: Dialect + EvalDialect, C: SemanticContext>(
 
 /// Spells `left operator quantifier(right)` for `ANY` and `ALL`, with the conversions proved for
 /// `occurrence`.
-fn quantified_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn quantified_text<C: SemanticContext>(
     occurrence: &Expr,
     left: &Expr,
     operator: &BinaryOperator,
     quantifier: &str,
     right: &Expr,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let coercions = context
         .evidence()
@@ -2947,12 +2941,12 @@ fn quantified_text<D: Dialect + EvalDialect, C: SemanticContext>(
 }
 
 /// Spells a row's fields under their comparison conversions.
-fn tested_operand_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn tested_operand_text<C: SemanticContext>(
     left: &Expr,
     proof: Option<&QuantifiedCoercions<C::Operator, C::Cast, C::Type>>,
     against_subquery: bool,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let fields = || against_subquery.then(|| row_fields(left)).flatten();
     let comparisons = match proof {
@@ -3033,12 +3027,12 @@ fn row_fields(expr: &Expr) -> Option<Vec<&Expr>> {
 
 /// Spells the right operand of a quantified comparison with its elements and the array it yields
 /// converted as proved.
-fn quantified_array_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn quantified_array_text<C: SemanticContext>(
     right: &Expr,
     element_conversions: &QuantifiedElements<C::Cast, C::Type>,
     array: Option<&Coercion<C::Cast, C::Type>>,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<String>, CanonicalizeError> {
     let inconsistent = |reason: &str| CanonicalizeError::Unsupported(reason.to_string());
     let (constructor, conversions) = match element_conversions {
@@ -3105,10 +3099,10 @@ fn cast_constructor(expr: &Expr) -> Option<&Array> {
 
 /// Spells the parenthesized argument of `ANY`, `ALL` or `LIKE ANY`. A tuple or a subquery
 /// brings its own parentheses, so however many enclose it in the input, it gets one pair.
-fn argument_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn argument_text<C: SemanticContext>(
     argument: &Expr,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let text = normalize_expr_inner(argument, depth + 1, false, context)?;
     Ok(
@@ -3126,10 +3120,7 @@ fn argument_text<D: Dialect + EvalDialect, C: SemanticContext>(
 /// PostgreSQL deparses, and array dimensions and bounds, which it ignores, collapse into one
 /// `[]`. Quoted, custom and search-path names such as `"char"`, `bpchar` and `int4` keep their
 /// spelling, because they are looked up and can name another type.
-fn type_text<D: Dialect + EvalDialect, C: SemanticContext>(
-    data_type: &DataType,
-    context: &RenderContext<'_, D, C>,
-) -> String {
+fn type_text<C: SemanticContext>(data_type: &DataType, context: &RenderContext<'_, C>) -> String {
     if !context.canonicalizer.type_keywords_are_synonyms {
         return data_type.to_string();
     }
@@ -3237,10 +3228,10 @@ fn reject_quantifier_name(name: &ObjectName) -> Result<(), CanonicalizeError> {
 }
 
 /// Spells a dotted name, folding the last part as a column and the others as qualifiers.
-fn qualified_name_text<'i, D: Dialect + EvalDialect, C: SemanticContext>(
+fn qualified_name_text<'i, C: SemanticContext>(
     parts: impl ExactSizeIterator<Item = &'i Ident>,
     place: NamePlace,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let column = parts.len().saturating_sub(1);
     Ok(parts
@@ -3263,10 +3254,7 @@ fn qualified_name_text<'i, D: Dialect + EvalDialect, C: SemanticContext>(
 /// Enclosing hides a query that only starts an item, as in `(SELECT a FROM u)[1]`, and a bare
 /// subquery keeps its query first however many parentheses enclose it. Every other item keeps
 /// its sorted place, and a list whose items all start with a query fails to read back.
-fn open_list<D: Dialect + EvalDialect, C: SemanticContext>(
-    items: &mut [String],
-    context: &RenderContext<'_, D, C>,
-) {
+fn open_list<C: SemanticContext>(items: &mut [String], context: &RenderContext<'_, C>) {
     if items
         .first()
         .is_none_or(|head| !starts_with_query(head, context))
@@ -3292,10 +3280,7 @@ fn open_list<D: Dialect + EvalDialect, C: SemanticContext>(
 /// Reports whether sqlparser reads a query at the start of `text`, as it tries to at the start
 /// of an `IN` list. A query starts with a parenthesis or a keyword, so any other text is
 /// answered without parsing.
-fn starts_with_query<D: Dialect + EvalDialect, C: SemanticContext>(
-    text: &str,
-    context: &RenderContext<'_, D, C>,
-) -> bool {
+fn starts_with_query<C: SemanticContext>(text: &str, context: &RenderContext<'_, C>) -> bool {
     let first_word = text
         .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
         .next()
@@ -3319,11 +3304,11 @@ fn refused(form: &str) -> CanonicalizeError {
 /// a qualifier and written without `AS`, which Oracle refuses there. `ONLY` keeps descendant
 /// tables out of the rows read, so it is kept, while `u *` reads what a bare `u` reads and is
 /// written as `u`.
-fn subquery_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn subquery_text<C: SemanticContext>(
     query: &Query,
     depth: usize,
     scalar: bool,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let unsupported = |part: &str| {
         CanonicalizeError::Unsupported(format!("{part} in a subquery is not supported"))
@@ -3371,7 +3356,7 @@ fn subquery_text<D: Dialect + EvalDialect, C: SemanticContext>(
             }
             SelectItem::ExprWithAlias { expr, .. }
                 if context.is_semantic()
-                    && <dyn Dialect>::is::<PostgreSqlDialect>(context.canonicalizer.dialect)
+                    && context.canonicalizer.dialect.is::<PostgreSqlDialect>()
                     && scalar
                     && select.projection.len() == 1 =>
             {
@@ -3450,11 +3435,11 @@ fn subquery_text<D: Dialect + EvalDialect, C: SemanticContext>(
 /// Spells a plain call, refusing the aggregate and window forms no `WHERE` clause can hold.
 ///
 /// `call` is the expression holding `function`, the occurrence a semantic context proves.
-fn function_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn function_text<C: SemanticContext>(
     call: &Expr,
     function: &Function,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let Function { name, args, .. } = function;
     reject_quantifier_name(name)?;
@@ -3604,12 +3589,12 @@ fn is_plain_call(function: &Function) -> bool {
     clippy::type_complexity,
     reason = "argument plans preserve both catalog handle types"
 )]
-fn append_function_args<D: Dialect + EvalDialect, C: SemanticContext>(
+fn append_function_args<C: SemanticContext>(
     text: &mut String,
     args: &[FunctionArg],
     conversions: Option<&[Option<Coercion<C::Cast, C::Type>>]>,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<Option<()>, CanonicalizeError> {
     for (index, arg) in args.iter().enumerate() {
         let (name, value) = match arg {
@@ -3681,10 +3666,10 @@ fn append_function_args<D: Dialect + EvalDialect, C: SemanticContext>(
 }
 
 /// Spells a comma separated list of expressions in their written order.
-fn list_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn list_text<C: SemanticContext>(
     items: &[Expr],
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     Ok(items
         .iter()
@@ -3694,12 +3679,12 @@ fn list_text<D: Dialect + EvalDialect, C: SemanticContext>(
 }
 
 /// Spells `CEIL` or `FLOOR` with its optional date part or scale.
-fn rounding_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn rounding_text<C: SemanticContext>(
     name: &str,
     expr: &Expr,
     field: &CeilFloorKind,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let expr = normalize_expr_inner(expr, depth + 1, false, context)?;
     Ok(match field {
@@ -3710,10 +3695,10 @@ fn rounding_text<D: Dialect + EvalDialect, C: SemanticContext>(
 }
 
 /// Spells an interval with its value normalized and its qualifiers as sqlparser writes them.
-fn interval_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn interval_text<C: SemanticContext>(
     interval: &Interval,
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let Interval {
         value,
@@ -3754,11 +3739,11 @@ fn interval_text<D: Dialect + EvalDialect, C: SemanticContext>(
 /// Parentheses around the root decide what it is, since `(c).f` reads a field of the value
 /// `c` while `c.f` may read column `f` of table `c`, so a parenthesized root keeps one pair.
 /// A bare name in the access may be a table, so it folds with the qualifier rule.
-fn field_access_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn field_access_text<C: SemanticContext>(
     root: &Expr,
     access_chain: &[AccessExpr],
     depth: usize,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let mut text = match root {
         Expr::Nested(inner) => format!(
@@ -3839,10 +3824,7 @@ fn literal_access() -> CanonicalizeError {
 ///
 /// A boolean counts only where `TRUE` is reserved, because SQLite reads `TRUE` and `FALSE` as
 /// columns of those names when the table has them.
-fn is_literal<D: Dialect + EvalDialect, C: SemanticContext>(
-    mut expr: &Expr,
-    context: &RenderContext<'_, D, C>,
-) -> bool {
+fn is_literal<C: SemanticContext>(mut expr: &Expr, context: &RenderContext<'_, C>) -> bool {
     // A loop, because a tree built in code can nest deeper than the stack allows.
     loop {
         match expr {
@@ -3874,10 +3856,10 @@ fn literal_is(expression: &Expr, expected: KnownLiteral) -> bool {
 }
 
 /// Spells an object name that names a column, refusing a part computed by a function.
-fn object_name_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn object_name_text<C: SemanticContext>(
     name: &ObjectName,
     place: NamePlace,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let parts = name
         .0
@@ -3983,8 +3965,8 @@ enum Folding {
 ///
 /// The dialect decides how identifiers fold, so it decides which two spellings mean one
 /// column. Build this from the dialect that parsed whatever you hand it.
-pub struct Canonicalizer<'a, D> {
-    dialect: &'a D,
+pub struct Canonicalizer<'a> {
+    dialect: &'a dyn Dialect,
     folding: Folding,
     qualifier_folding: Folding,
     /// Whether a bare `TRUE` is always the boolean, and never a column named `true`.
@@ -4001,33 +3983,31 @@ pub struct Canonicalizer<'a, D> {
     rows_compare_by_field: bool,
 }
 
-impl<'a, D: Dialect + EvalDialect> Canonicalizer<'a, D> {
-    /// Reads the folding rules for `dialect`, which also evaluates the expressions whose facts
-    /// the canonicalizer proves.
+impl<'a> Canonicalizer<'a> {
+    /// Reads the folding rules for `dialect`.
     #[must_use]
-    pub fn new(dialect: &'a D) -> Self {
+    pub fn new(dialect: &'a dyn Dialect) -> Self {
         // A dialect that delegates to another reports that other one's identity here.
-        let erased: &dyn Dialect = dialect;
-        let folding = if erased.is::<PostgreSqlDialect>() {
+        let folding = if dialect.is::<PostgreSqlDialect>() {
             Folding::LowerUnquoted
-        } else if erased.is::<AnsiDialect>() {
+        } else if dialect.is::<AnsiDialect>() {
             Folding::UpperUnquoted
-        } else if erased.is::<MySqlDialect>() || erased.is::<SQLiteDialect>() {
+        } else if dialect.is::<MySqlDialect>() || dialect.is::<SQLiteDialect>() {
             Folding::CaseInsensitive
         } else {
             Folding::Exact
         };
         // MySQL matches table and database names by case unless the server sets
         // `lower_case_table_names`, so folding them could merge two tables.
-        let qualifier_folding = if erased.is::<MySqlDialect>() {
+        let qualifier_folding = if dialect.is::<MySqlDialect>() {
             Folding::Exact
         } else {
             folding
         };
-        let true_is_reserved = erased.is::<PostgreSqlDialect>()
-            || erased.is::<MySqlDialect>()
-            || erased.is::<AnsiDialect>();
-        let plus_is_numeric = true_is_reserved || erased.is::<SQLiteDialect>();
+        let true_is_reserved = dialect.is::<PostgreSqlDialect>()
+            || dialect.is::<MySqlDialect>()
+            || dialect.is::<AnsiDialect>();
+        let plus_is_numeric = true_is_reserved || dialect.is::<SQLiteDialect>();
         // PostgreSQL, MySQL and ANSI reject two conflicting implicit collations in either order,
         // while SQLite takes the left operand's.
         let collation_is_symmetric = true_is_reserved;
@@ -4038,10 +4018,10 @@ impl<'a, D: Dialect + EvalDialect> Canonicalizer<'a, D> {
             true_is_reserved,
             // MySQL reads a `CHAR` cast without a length as unlimited, so the spellings
             // PostgreSQL reads as one type are merged under PostgreSQL alone.
-            type_keywords_are_synonyms: erased.is::<PostgreSqlDialect>(),
+            type_keywords_are_synonyms: dialect.is::<PostgreSqlDialect>(),
             plus_is_numeric,
             collation_is_symmetric,
-            rows_compare_by_field: erased.is::<PostgreSqlDialect>(),
+            rows_compare_by_field: dialect.is::<PostgreSqlDialect>(),
         }
     }
 }
@@ -4058,11 +4038,11 @@ enum NamePlace {
 
 /// Resolves an identifier to the name the database would see, then spells it the one way
 /// that reads back as that same name.
-fn identifier_text<D: Dialect + EvalDialect, C: SemanticContext>(
+fn identifier_text<C: SemanticContext>(
     identifier: &Ident,
     folding: Folding,
     place: NamePlace,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> Result<String, CanonicalizeError> {
     let quoted = identifier.quote_style.is_some();
     // Case folding rules are stated for ASCII. Anything else keeps its exact spelling,
@@ -4282,9 +4262,9 @@ fn collect_flat_children<'a>(expr: &'a Expr, operator: &BinaryOperator) -> Vec<&
 /// Reads how `operator` treats the order of its operands under the canonicalizer's dialect.
 ///
 /// `AND` and `OR` never reach here, because their chains are flattened and sorted whole.
-const fn operand_order<D: Dialect + EvalDialect, C: SemanticContext>(
+const fn operand_order<C: SemanticContext>(
     operator: &BinaryOperator,
-    context: &RenderContext<'_, D, C>,
+    context: &RenderContext<'_, C>,
 ) -> OperandOrder {
     match operator {
         BinaryOperator::Eq

@@ -86,14 +86,14 @@ fn semantic_case_omits_a_proven_null_else_branch() {
         .parse_expr()
         .unwrap();
     assert_eq!(
-        Canonicalizer::new(&dialect)
-            .normalize_with_context(
-                &expression,
-                &mut LiteralContext,
-                sqlparser_canonicalize::Site::Value,
-            )
-            .unwrap()
-            .to_string(),
+        Canonicalizer::normalize_with_context(
+            &dialect,
+            &expression,
+            &mut LiteralContext,
+            sqlparser_canonicalize::Site::Value,
+        )
+        .unwrap()
+        .to_string(),
         "CASE WHEN enabled THEN 1 END"
     );
 }
@@ -107,14 +107,14 @@ fn semantic_subquery_omits_a_proven_true_filter() {
         .parse_expr()
         .unwrap();
     assert_eq!(
-        Canonicalizer::new(&dialect)
-            .normalize_with_context(
-                &expression,
-                &mut LiteralContext,
-                sqlparser_canonicalize::Site::Filter,
-            )
-            .unwrap()
-            .to_string(),
+        Canonicalizer::normalize_with_context(
+            &dialect,
+            &expression,
+            &mut LiteralContext,
+            sqlparser_canonicalize::Site::Filter,
+        )
+        .unwrap()
+        .to_string(),
         "identifier IN (SELECT identifier FROM permitted)"
     );
 }
@@ -129,14 +129,14 @@ fn sqlite_proves_facts_under_its_own_evaluation() {
         .parse_expr()
         .unwrap();
     assert_eq!(
-        Canonicalizer::new(&dialect)
-            .normalize_with_context(
-                &expression,
-                &mut LiteralContext,
-                sqlparser_canonicalize::Site::Filter,
-            )
-            .unwrap()
-            .to_string(),
+        Canonicalizer::normalize_with_context(
+            &dialect,
+            &expression,
+            &mut LiteralContext,
+            sqlparser_canonicalize::Site::Filter,
+        )
+        .unwrap()
+        .to_string(),
         "false"
     );
 }

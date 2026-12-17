@@ -3,10 +3,10 @@ use alloc::borrow::Cow;
 use core::convert::Infallible;
 use sql_values::postgres::BuiltinType;
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, Ident};
-use sqlparser::dialect::{AnsiDialect, Dialect, PostgreSqlDialect};
+use sqlparser::dialect::{AnsiDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 use sqlparser_canonicalize::{
-    CanonicalizeError, Canonicalizer, EvalDialect, SemanticContext, Site,
+    CanonicalDialect, CanonicalizeError, Canonicalizer, SemanticContext, Site,
 };
 use sqlparser_expr_eval::{
     Callee, CommonType, CommonTypeKind, Context, Evaluation, OperatorCoercions,
@@ -296,9 +296,9 @@ impl SemanticContext for Scope {
 }
 
 /// Renders a predicate with its supplied catalog and dialect.
-fn normalize<D: Dialect + EvalDialect>(
+fn normalize(
     source: &str,
-    dialect: &D,
+    dialect: &dyn CanonicalDialect<Scope>,
     site: Site,
     scope: &mut Scope,
 ) -> Result<String, CanonicalizeError> {
@@ -307,8 +307,7 @@ fn normalize<D: Dialect + EvalDialect>(
         .map_err(|error| CanonicalizeError::Parse(error.to_string()))?
         .parse_expr()
         .map_err(|error| CanonicalizeError::Parse(error.to_string()))?;
-    Canonicalizer::new(dialect)
-        .normalize_with_context(&expression, scope, site)
+    Canonicalizer::normalize_with_context(dialect, &expression, scope, site)
         .map(|canonical| canonical.text().to_owned())
 }
 
@@ -679,7 +678,8 @@ fn malformed_coalesce_argument_shape_is_refused() {
     };
     function.args = sqlparser::ast::FunctionArguments::Subquery(query);
     assert!(matches!(
-        Canonicalizer::new(&PostgreSqlDialect {}).normalize_with_context(
+        Canonicalizer::normalize_with_context(
+            &PostgreSqlDialect {},
             &expression,
             &mut Scope::default(),
             Site::Filter

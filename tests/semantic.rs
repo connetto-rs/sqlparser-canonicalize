@@ -554,8 +554,7 @@ fn reference(parts: &[&str]) -> Vec<Ident> {
 }
 
 fn normalize(context: &mut Evidence<'_>) -> Result<String, CanonicalizeError> {
-    Canonicalizer::new(&PostgreSqlDialect {})
-        .normalize_with_context(context.root, context, Site::Check)
+    Canonicalizer::normalize_with_context(&PostgreSqlDialect {}, context.root, context, Site::Check)
         .map(|canonical| canonical.text().to_owned())
 }
 
@@ -803,9 +802,9 @@ fn a_pattern_proof_never_turns_an_oracle_like_kind_into_postgresql_like() {
             patterns: vec![(&declared, proof)],
             ..Evidence::empty(&declared)
         };
-        let canonical = Canonicalizer::new(&oracle)
-            .normalize_with_context(&declared, &mut context, Site::Check)
-            .unwrap();
+        let canonical =
+            Canonicalizer::normalize_with_context(&oracle, &declared, &mut context, Site::Check)
+                .unwrap();
         assert_eq!(canonical.text(), format!("s {kind} 'a%'"));
     }
 }
@@ -2274,9 +2273,13 @@ fn nesting_past_the_depth_limit_is_refused_on_a_small_stack() {
                     let canonicalizer = Canonicalizer::new(&PostgreSqlDialect {});
                     (
                         canonicalizer.normalize_where_clause(Some(&root)),
-                        canonicalizer
-                            .normalize_with_context(&root, &mut Evidence::empty(&root), Site::Check)
-                            .map(|canonical| canonical.text().to_owned()),
+                        Canonicalizer::normalize_with_context(
+                            &PostgreSqlDialect {},
+                            &root,
+                            &mut Evidence::empty(&root),
+                            Site::Check,
+                        )
+                        .map(|canonical| canonical.text().to_owned()),
                     )
                 })
                 .unwrap()
@@ -2727,7 +2730,6 @@ fn empty_proved_column_references_are_refused() {
 #[test]
 fn unquotable_column_and_field_roots_are_refused() {
     let column = || Expr::Identifier(Ident::new("not"));
-    let canonicalizer = Canonicalizer::new(&sqlparser::dialect::GenericDialect {});
     for root in [
         column(),
         Expr::CompoundFieldAccess {
@@ -2738,9 +2740,13 @@ fn unquotable_column_and_field_roots_are_refused() {
         },
     ] {
         assert!(matches!(
-            canonicalizer
-                .normalize_with_context(&root, &mut Evidence::empty(&root), Site::Check)
-                .map(|canonical| canonical.text().to_owned()),
+            Canonicalizer::normalize_with_context(
+                &sqlparser::dialect::GenericDialect {},
+                &root,
+                &mut Evidence::empty(&root),
+                Site::Check,
+            )
+            .map(|canonical| canonical.text().to_owned()),
             Err(CanonicalizeError::Unsupported(_))
         ));
     }

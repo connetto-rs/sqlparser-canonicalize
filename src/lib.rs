@@ -10,7 +10,7 @@ use thiserror::Error;
 mod canonicalize;
 mod semantic;
 
-pub use canonicalize::{Canonicalizer, hash_canonical};
+pub use canonicalize::{CanonicalDialect, Canonicalizer, hash_canonical};
 pub use semantic::{CanonicalExpression, SemanticContext};
 pub use sqlparser_expr_eval::{EvalDialect, Site};
 

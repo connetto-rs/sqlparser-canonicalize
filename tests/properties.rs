@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 use sqlparser::ast::{SetExpr, Statement};
 use sqlparser::dialect::{
-    AnsiDialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+    AnsiDialect, Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
 };
 use sqlparser::parser::Parser;
 use sqlparser_canonicalize::Canonicalizer;
@@ -355,7 +355,7 @@ fn the_clause_entry_point_agrees_with_the_statement_one() {
         panic!("the test SQL is a plain SELECT");
     };
 
-    let canonicalizer = Canonicalizer::new(&dialect);
+    let canonicalizer = Canonicalizer::new(&dialect as &dyn Dialect);
     assert_eq!(
         canonicalizer
             .normalize_where_clause(select.selection.as_ref())

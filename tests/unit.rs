@@ -6,7 +6,7 @@ use sqlparser::dialect::{
     SnowflakeDialect,
 };
 use sqlparser::parser::Parser;
-use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, EvalDialect, hash_canonical};
+use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer, hash_canonical};
 
 #[test]
 fn test_normalize_simple() {
@@ -104,13 +104,11 @@ fn two_different_membership_terms_are_two_predicates() {
 
 #[test]
 fn a_plain_membership_subquery_is_canonicalized() {
-    fn check<D: Dialect + EvalDialect>(dialect: &D) {
+    for dialect in [&MySqlDialect {} as &dyn Dialect, &SQLiteDialect {}] {
         let result = Canonicalizer::new(dialect)
             .normalize_sql("SELECT * FROM orders WHERE id IN (SELECT id FROM items)");
         assert_eq!(result.as_deref(), Ok("id IN (SELECT id FROM items)"));
     }
-    check(&MySqlDialect {});
-    check(&SQLiteDialect {});
 }
 
 #[test]
@@ -160,7 +158,13 @@ fn table_membership_refuses_non_expression_arguments() {
 
 #[test]
 fn subquery_index_directives_are_refused() {
-    fn check<D: Dialect + EvalDialect>(dialect: &D, directives: &[&str]) {
+    for (dialect, directives) in [
+        (
+            &MySqlDialect {} as &dyn Dialect,
+            &["USE INDEX (idx)", "FORCE INDEX (idx)", "IGNORE INDEX (idx)"][..],
+        ),
+        (&SQLiteDialect {}, &["INDEXED BY idx", "NOT INDEXED"][..]),
+    ] {
         for directive in directives {
             let sql =
                 format!("SELECT * FROM orders WHERE id IN (SELECT id FROM items {directive})");
@@ -171,11 +175,6 @@ fn subquery_index_directives_are_refused() {
             );
         }
     }
-    check(
-        &MySqlDialect {},
-        &["USE INDEX (idx)", "FORCE INDEX (idx)", "IGNORE INDEX (idx)"],
-    );
-    check(&SQLiteDialect {}, &["INDEXED BY idx", "NOT INDEXED"]);
 }
 
 #[test]
@@ -455,7 +454,7 @@ fn postfix_null_tests_canonicalize_as_their_infix_form() {
         ("flag = (age NOT NULL)", "flag = (age IS NOT NULL)"),
         ("age NOT NULL + 1", "(age IS NOT NULL) + 1"),
     ];
-    fn same_as_infix<D: Dialect + EvalDialect>(dialect: &D, pairs: &[(&str, &str)]) {
+    let same_as_infix = |dialect: &dyn Dialect, pairs: &[(&str, &str)]| {
         for (postfix, infix) in pairs {
             assert_eq!(
                 canonical_texts(dialect, &[postfix]),
@@ -463,7 +462,7 @@ fn postfix_null_tests_canonicalize_as_their_infix_form() {
                 "{dialect:?} {postfix}"
             );
         }
-    }
+    };
     same_as_infix(&PostgreSqlDialect {}, &single_keywords);
     same_as_infix(&SQLiteDialect {}, &single_keywords);
     same_as_infix(&SQLiteDialect {}, &sqlite_only);
@@ -515,7 +514,7 @@ fn test_normalize_like_with_escape() {
 
 #[test]
 fn oracle_like_kinds_keep_their_operator() {
-    fn check<D: Dialect + EvalDialect>(dialect: &D) {
+    for dialect in [&OracleDialect {} as &dyn Dialect, &GenericDialect {}] {
         let canonicalizer = Canonicalizer::new(dialect);
         let normalize = |predicate: &str| {
             canonicalizer
@@ -533,8 +532,6 @@ fn oracle_like_kinds_keep_their_operator() {
             );
         }
     }
-    check(&OracleDialect {});
-    check(&GenericDialect {});
 }
 
 #[test]
@@ -851,7 +848,7 @@ fn test_quoted_identifier_carrying_its_delimiter_is_escaped() {
     assert_eq!(deeper, "(\"a\"\"\"\"b\" = 1)");
 }
 
-fn assert_canonical<D: Dialect + EvalDialect>(dialect: &D, cases: &[(&str, &str)]) {
+fn assert_canonical(dialect: &dyn Dialect, cases: &[(&str, &str)]) {
     let canonicalizer = Canonicalizer::new(dialect);
     for (predicate, expected) in cases {
         let sql = format!("SELECT * FROM t WHERE {predicate}");
@@ -902,7 +899,7 @@ fn predicates_that_are_not_operands_stay_unparenthesized() {
     );
 }
 
-fn canonical_texts<D: Dialect + EvalDialect>(dialect: &D, predicates: &[&str]) -> Vec<String> {
+fn canonical_texts(dialect: &dyn Dialect, predicates: &[&str]) -> Vec<String> {
     let canonicalizer = Canonicalizer::new(dialect);
     predicates
         .iter()
@@ -1152,13 +1149,16 @@ fn mysql_membership_and_full_text_search_normalize_their_names() {
 
 #[test]
 fn a_quantified_pattern_match_keeps_its_quantifier() {
-    let cases = [
-        ("x LIKE ANY ('a', 'b')", "x LIKE ANY ('a', 'b')"),
-        ("x LIKE ('a', 'b')", "x LIKE ('a', 'b')"),
-        ("X NOT ILIKE ANY (('a', 'b'))", "x NOT ILIKE ANY ('a', 'b')"),
-    ];
-    assert_canonical(&PostgreSqlDialect {}, &cases);
-    assert_canonical(&MySqlDialect {}, &cases);
+    for dialect in [&PostgreSqlDialect {} as &dyn Dialect, &MySqlDialect {}] {
+        assert_canonical(
+            dialect,
+            &[
+                ("x LIKE ANY ('a', 'b')", "x LIKE ANY ('a', 'b')"),
+                ("x LIKE ('a', 'b')", "x LIKE ('a', 'b')"),
+                ("X NOT ILIKE ANY (('a', 'b'))", "x NOT ILIKE ANY ('a', 'b')"),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -1199,7 +1199,7 @@ fn json_path_access_is_refused() {
     }
 }
 
-fn assert_unsupported<D: Dialect + EvalDialect>(dialect: &D, predicates: &[&str]) {
+fn assert_unsupported(dialect: &dyn Dialect, predicates: &[&str]) {
     let canonicalizer = Canonicalizer::new(dialect);
     for predicate in predicates {
         let sql = format!("SELECT * FROM t WHERE {predicate}");
@@ -1249,9 +1249,9 @@ fn aggregate_and_window_calls_are_refused() {
             "string_agg(x, ',' ORDER BY x) = 'a'",
         ],
     );
-    let keep = ["max(x) KEEP (DENSE_RANK FIRST ORDER BY d) > 1"];
-    assert_unsupported(&GenericDialect {}, &keep);
-    assert_unsupported(&OracleDialect {}, &keep);
+    for dialect in [&GenericDialect {} as &dyn Dialect, &OracleDialect {}] {
+        assert_unsupported(dialect, &["max(x) KEEP (DENSE_RANK FIRST ORDER BY d) > 1"]);
+    }
 }
 
 #[test]
@@ -1937,7 +1937,11 @@ fn a_caller_built_form_no_predicate_holds_is_refused() {
 
 #[test]
 fn a_missing_filter_is_the_filter_true_where_true_is_reserved() {
-    fn check<D: Dialect + EvalDialect>(dialect: &D) {
+    for dialect in [
+        &PostgreSqlDialect {} as &dyn Dialect,
+        &MySqlDialect {},
+        &AnsiDialect {},
+    ] {
         let canonicalizer = Canonicalizer::new(dialect);
         for sql in [
             "SELECT * FROM t",
@@ -1955,15 +1959,12 @@ fn a_missing_filter_is_the_filter_true_where_true_is_reserved() {
             Ok("true")
         );
     }
-    check(&PostgreSqlDialect {});
-    check(&MySqlDialect {});
-    check(&AnsiDialect {});
 }
 
 #[test]
 fn a_missing_filter_is_one_equals_one_where_true_may_name_a_column() {
     // SQLite reads a bare `TRUE` as a column named `true` when the table has one.
-    fn check<D: Dialect + EvalDialect>(dialect: &D) {
+    for dialect in [&SQLiteDialect {} as &dyn Dialect, &GenericDialect {}] {
         let canonicalizer = Canonicalizer::new(dialect);
         for sql in ["SELECT * FROM t", "SELECT * FROM t WHERE 1 = 1"] {
             assert_eq!(
@@ -1985,8 +1986,6 @@ fn a_missing_filter_is_one_equals_one_where_true_may_name_a_column() {
             Ok("x IN (SELECT id FROM u WHERE true)")
         );
     }
-    check(&SQLiteDialect {});
-    check(&GenericDialect {});
 }
 
 #[test]
@@ -2009,15 +2008,18 @@ fn mirrored_comparisons_share_a_key() {
 fn comparisons_between_two_columns_keep_their_order_where_the_left_collation_wins() {
     // SQLite compares two columns under the left one's collation, so `b > a` and `a < b` can
     // differ. Against a literal the column's collation applies on either side.
-    let cases = [
-        ("b > a", "(b > a)"),
-        ("a < b", "(a < b)"),
-        ("age > 18", "(18 < age)"),
-        ("18 < age", "(18 < age)"),
-        ("b > b", "(b < b)"),
-    ];
-    assert_canonical(&SQLiteDialect {}, &cases);
-    assert_canonical(&GenericDialect {}, &cases);
+    for dialect in [&SQLiteDialect {} as &dyn Dialect, &GenericDialect {}] {
+        assert_canonical(
+            dialect,
+            &[
+                ("b > a", "(b > a)"),
+                ("a < b", "(a < b)"),
+                ("age > 18", "(18 < age)"),
+                ("18 < age", "(18 < age)"),
+                ("b > b", "(b < b)"),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -2029,9 +2031,13 @@ fn sums_and_products_order_their_operands_where_plus_is_numeric() {
         ("b - a = 1", "((b - a) = 1)"),
         ("(c + b) + a = 1", "(((b + c) + a) = 1)"),
     ];
-    assert_canonical(&PostgreSqlDialect {}, &cases);
-    assert_canonical(&MySqlDialect {}, &cases);
-    assert_canonical(&SQLiteDialect {}, &cases);
+    for dialect in [
+        &PostgreSqlDialect {} as &dyn Dialect,
+        &MySqlDialect {},
+        &SQLiteDialect {},
+    ] {
+        assert_canonical(dialect, &cases);
+    }
     assert_canonical(&AnsiDialect {}, &[("b + a = 1", "((A + B) = 1)")]);
     // SQL Server also concatenates strings with `+`, so dialects without a numeric `+` keep
     // the written order.
@@ -2050,17 +2056,20 @@ fn field_access_on_a_literal_is_refused() {
 #[test]
 fn equality_between_two_columns_keeps_its_order_where_the_left_collation_wins() {
     // SQLite compares `a = b` under `a`'s collation and `b = a` under `b`'s.
-    let cases = [
-        ("b = a", "(b = a)"),
-        ("a = b", "(a = b)"),
-        ("b <> a", "(b != a)"),
-        ("b IS DISTINCT FROM a", "(b IS DISTINCT FROM a)"),
-        ("x = 1", "(1 = x)"),
-        ("1 = x", "(1 = x)"),
-        ("a IS NOT DISTINCT FROM 1", "(1 IS NOT DISTINCT FROM a)"),
-    ];
-    assert_canonical(&SQLiteDialect {}, &cases);
-    assert_canonical(&GenericDialect {}, &cases);
+    for dialect in [&SQLiteDialect {} as &dyn Dialect, &GenericDialect {}] {
+        assert_canonical(
+            dialect,
+            &[
+                ("b = a", "(b = a)"),
+                ("a = b", "(a = b)"),
+                ("b <> a", "(b != a)"),
+                ("b IS DISTINCT FROM a", "(b IS DISTINCT FROM a)"),
+                ("x = 1", "(1 = x)"),
+                ("1 = x", "(1 = x)"),
+                ("a IS NOT DISTINCT FROM 1", "(1 IS NOT DISTINCT FROM a)"),
+            ],
+        );
+    }
     assert_canonical(&PostgreSqlDialect {}, &[("b = a", "(a = b)")]);
 }
 

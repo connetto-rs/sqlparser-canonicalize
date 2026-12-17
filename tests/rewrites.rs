@@ -144,8 +144,7 @@ fn normalized_in(source: &str, site: Site, scope: &mut Scope) -> String {
         .unwrap()
         .parse_expr()
         .unwrap();
-    Canonicalizer::new(&PostgreSqlDialect {})
-        .normalize_with_context(&expression, scope, site)
+    Canonicalizer::normalize_with_context(&PostgreSqlDialect {}, &expression, scope, site)
         .unwrap()
         .text()
         .to_owned()
@@ -315,10 +314,14 @@ fn chain_refresh_preserves_original_occurrences() {
             }
         }
         assert_eq!(
-            Canonicalizer::new(&PostgreSqlDialect {})
-                .normalize_with_context(&expression, &mut scope, Site::Filter)
-                .unwrap()
-                .text(),
+            Canonicalizer::normalize_with_context(
+                &PostgreSqlDialect {},
+                &expression,
+                &mut scope,
+                Site::Filter
+            )
+            .unwrap()
+            .text(),
             expected
         );
     }

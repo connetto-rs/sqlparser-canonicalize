@@ -156,16 +156,18 @@ fn null_predicate_has_distinct_filter_and_check_keys() {
         .unwrap()
         .parse_expr()
         .unwrap();
-    let canonicalizer = Canonicalizer::new(&PostgreSqlDialect {});
-    let filter = canonicalizer
-        .normalize_with_context(&expression, &mut Scope::default(), Site::Filter)
-        .unwrap();
-    let check = canonicalizer
-        .normalize_with_context(&expression, &mut Scope::default(), Site::Check)
-        .unwrap();
-    let value = canonicalizer
-        .normalize_with_context(&expression, &mut Scope::default(), Site::Value)
-        .unwrap();
+    let normalize = |site| {
+        Canonicalizer::normalize_with_context(
+            &PostgreSqlDialect {},
+            &expression,
+            &mut Scope::default(),
+            site,
+        )
+        .unwrap()
+    };
+    let filter = normalize(Site::Filter);
+    let check = normalize(Site::Check);
+    let value = normalize(Site::Value);
     assert_eq!(filter.to_string(), "NULL");
     assert_eq!(filter.text(), check.text());
     assert_ne!(filter, check);
@@ -208,9 +210,13 @@ fn shadowed_bpchar_keeps_operations_as_written() {
             shadow_bpchar: true,
             ..Scope::default()
         };
-        let result = Canonicalizer::new(&PostgreSqlDialect {})
-            .normalize_with_context(&expression, &mut scope, Site::Filter)
-            .unwrap();
+        let result = Canonicalizer::normalize_with_context(
+            &PostgreSqlDialect {},
+            &expression,
+            &mut scope,
+            Site::Filter,
+        )
+        .unwrap();
         assert_eq!(result.text(), expected);
     }
 }
@@ -234,9 +240,13 @@ fn cast_function_spelling_respects_arity() {
             cast_arity: Some(arity),
             ..Scope::default()
         };
-        let result = Canonicalizer::new(&PostgreSqlDialect {})
-            .normalize_with_context(&expression, &mut scope, Site::Filter)
-            .unwrap();
+        let result = Canonicalizer::normalize_with_context(
+            &PostgreSqlDialect {},
+            &expression,
+            &mut scope,
+            Site::Filter,
+        )
+        .unwrap();
         assert_eq!(result.text(), expected);
     }
 }
@@ -253,7 +263,8 @@ fn cast_description_errors_propagate() {
         fail_description: true,
         ..Scope::default()
     };
-    let result = Canonicalizer::new(&PostgreSqlDialect {}).normalize_with_context(
+    let result = Canonicalizer::normalize_with_context(
+        &PostgreSqlDialect {},
         &expression,
         &mut scope,
         Site::Filter,
@@ -275,9 +286,13 @@ fn shadowed_uuid_keeps_literal_input_as_written() {
         shadow_uuid: true,
         ..Scope::default()
     };
-    let result = Canonicalizer::new(&PostgreSqlDialect {})
-        .normalize_with_context(&expression, &mut scope, Site::Filter)
-        .unwrap();
+    let result = Canonicalizer::normalize_with_context(
+        &PostgreSqlDialect {},
+        &expression,
+        &mut scope,
+        Site::Filter,
+    )
+    .unwrap();
     assert_eq!(
         result.text(),
         "(identifier = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')"
@@ -299,7 +314,8 @@ fn existing_literal_elisions_use_the_evaluation_context() {
             fail_literals: true,
             ..Scope::default()
         };
-        let result = Canonicalizer::new(&PostgreSqlDialect {}).normalize_with_context(
+        let result = Canonicalizer::normalize_with_context(
+            &PostgreSqlDialect {},
             &expression,
             &mut scope,
             Site::Filter,
@@ -613,8 +629,7 @@ fn cast_text(source: &str, scope: &mut CastScope) -> Result<String, Canonicalize
         .try_with_sql(source)
         .and_then(|mut parser| parser.parse_expr())
         .map_err(|error| CanonicalizeError::Parse(error.to_string()))?;
-    Canonicalizer::new(&PostgreSqlDialect {})
-        .normalize_with_context(&expression, scope, Site::Value)
+    Canonicalizer::normalize_with_context(&PostgreSqlDialect {}, &expression, scope, Site::Value)
         .map(|canonical| canonical.text().to_owned())
 }
 
@@ -876,16 +891,16 @@ fn constant_constructor_casts_share_the_stored_array_spelling() {
                         .unwrap()
                         .parse_expr()
                         .unwrap();
-                    let canonical = Canonicalizer::new(&PostgreSqlDialect {})
-                        .normalize_with_context(
-                            &expression,
-                            &mut CastScope {
-                                quantified,
-                                ..CastScope::default()
-                            },
-                            site,
-                        )
-                        .unwrap();
+                    let canonical = Canonicalizer::normalize_with_context(
+                        &PostgreSqlDialect {},
+                        &expression,
+                        &mut CastScope {
+                            quantified,
+                            ..CastScope::default()
+                        },
+                        site,
+                    )
+                    .unwrap();
                     assert_eq!(canonical.text(), expected, "{source}");
                 }
             }
