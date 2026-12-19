@@ -23,8 +23,8 @@ use sqlparser::ast::{
     DateTimeField, Distinct, Expr, ExtractSyntax, Function, FunctionArg, FunctionArgExpr,
     FunctionArgOperator, FunctionArguments, GroupByExpr, Ident, InTarget, Interval, LikeKind,
     LimitClause, ObjectName, ObjectNamePart, Query, Select, SelectItem, SelectModifiers, SetExpr,
-    Statement, Subscript, TableAlias, TableFactor, TableInheritance, TimezoneInfo, UnaryOperator,
-    Value,
+    Statement, Subscript, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs,
+    TableInheritance, TimezoneInfo, UnaryOperator, Value,
 };
 use sqlparser::dialect::{AnsiDialect, Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::keywords::ALL_KEYWORDS;
@@ -3297,13 +3297,15 @@ fn refused(form: &str) -> CanonicalizeError {
     CanonicalizeError::Unsupported(format!("{form} is not supported in a predicate"))
 }
 
-/// Spells a subquery in the shape the crate serves, `SELECT items FROM table [WHERE filter]`.
+/// Spells a subquery in the shape the crate serves, `SELECT items FROM table [WHERE filter]`,
+/// where the table may be a function call such as `jsonb_to_recordset(j) r(a UUID, b TEXT)`.
 ///
 /// Grouping and ordering are refused, and projection aliases require a scalar output-name non-use proof.
 /// A table alias only names the table for the qualifiers that follow, so it is kept, folded as
 /// a qualifier and written without `AS`, which Oracle refuses there. `ONLY` keeps descendant
 /// tables out of the rows read, so it is kept, while `u *` reads what a bare `u` reads and is
-/// written as `u`.
+/// written as `u`. A call keeps its arguments in order and the column list of its alias, each
+/// column folded as a column and its type spelled as a cast's type is.
 fn subquery_text<C: SemanticContext>(
     query: &Query,
     depth: usize,
@@ -3327,7 +3329,7 @@ fn subquery_text<C: SemanticContext>(
     let TableFactor::Table {
         name,
         alias,
-        args: None,
+        args,
         with_hints,
         version: None,
         with_ordinality: false,
@@ -3376,25 +3378,40 @@ fn subquery_text<C: SemanticContext>(
         })
         .collect::<Result<Vec<_>, _>>()?
         .join(", ");
-    let table = name
-        .0
-        .iter()
-        .map(|part| match part.as_ident() {
-            Some(part) => identifier_text(
-                part,
-                context.canonicalizer.qualifier_folding,
-                NamePlace::Operand,
-                context,
-            ),
-            None => Err(unsupported("a computed table name")),
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .join(".");
+    let table = if args.is_some() {
+        object_name_text(name, NamePlace::Function, context)?
+    } else {
+        name.0
+            .iter()
+            .map(|part| match part.as_ident() {
+                Some(part) => identifier_text(
+                    part,
+                    context.canonicalizer.qualifier_folding,
+                    NamePlace::Operand,
+                    context,
+                ),
+                None => Err(unsupported("a computed table name")),
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(".")
+    };
     let only = match inheritance {
         Some(TableInheritance::Only { parenthesized: _ }) => "ONLY ",
         Some(TableInheritance::IncludeDescendants) | None => "",
     };
+    let filter_context = RenderContext {
+        in_projection: false,
+        ..*context
+    };
     let mut text = format!("SELECT {items} FROM {only}{table}");
+    if let Some(TableFunctionArgs { args, settings }) = args {
+        if settings.is_some() {
+            return Err(unsupported("a table option"));
+        }
+        text.push('(');
+        append_function_args(&mut text, args, None, depth, &filter_context)?;
+        text.push(')');
+    }
     if let Some(TableAlias {
         explicit: _,
         name,
@@ -3402,7 +3419,7 @@ fn subquery_text<C: SemanticContext>(
         at,
     }) = alias
     {
-        if !columns.is_empty() || at.is_some() {
+        if (args.is_none() && !columns.is_empty()) || at.is_some() {
             return Err(unsupported("a table alias with columns or an index"));
         }
         text.push(' ');
@@ -3412,11 +3429,28 @@ fn subquery_text<C: SemanticContext>(
             NamePlace::Operand,
             context,
         )?);
+        if !columns.is_empty() {
+            let columns = columns
+                .iter()
+                .map(|TableAliasColumnDef { name, data_type }| {
+                    let name = identifier_text(
+                        name,
+                        context.canonicalizer.folding,
+                        NamePlace::Operand,
+                        context,
+                    )?;
+                    Ok(match data_type {
+                        Some(data_type) => format!("{name} {}", type_text(data_type, context)),
+                        None => name,
+                    })
+                })
+                .collect::<Result<Vec<_>, CanonicalizeError>>()?
+                .join(", ");
+            text.push('(');
+            text.push_str(&columns);
+            text.push(')');
+        }
     }
-    let filter_context = RenderContext {
-        in_projection: false,
-        ..*context
-    };
     // `WHERE TRUE` keeps every row, as a missing `WHERE` does, where `TRUE` is reserved.
     if let Some(filter) = select.selection.as_ref()
         && !(context.canonicalizer.true_is_reserved && literal_is(filter, KnownLiteral::True))

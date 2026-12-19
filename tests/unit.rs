@@ -156,6 +156,65 @@ fn table_membership_refuses_non_expression_arguments() {
     );
 }
 
+const LINK_SET: &str = "(namespace_id, link_id) IN (SELECT link.namespace_id, link.id FROM jsonb_to_recordset(CAST(current_setting('app.link_ids', true) AS JSONB)) link(namespace_id UUID, id UUID))";
+
+#[test]
+fn a_record_set_subquery_keeps_its_call_and_column_definitions() {
+    assert_canonical(
+        &PostgreSqlDialect {},
+        &[
+            (
+                "(namespace_id, link_id) IN (SELECT link.namespace_id, link.id FROM jsonb_to_recordset(current_setting('app.link_ids', true)::jsonb) AS link(namespace_id UUID, id UUID))",
+                LINK_SET,
+            ),
+            (
+                "(Namespace_Id, Link_Id) in (select Link.Namespace_Id, LINK.Id from JSONB_TO_RECORDSET(CAST(Current_Setting('app.link_ids', TRUE) AS jsonb)) Link (NAMESPACE_ID uuid, ID uuid))",
+                LINK_SET,
+            ),
+            (
+                "EXISTS (SELECT 1 FROM jsonb_to_recordset($1) AS r(Id INT) WHERE r.id = t.id)",
+                "EXISTS (SELECT 1 FROM jsonb_to_recordset($1) r(id INTEGER) WHERE (r.id = t.id))",
+            ),
+            (
+                "x IN (SELECT r.a FROM F() AS R(A))",
+                "x IN (SELECT r.a FROM f() r(a))",
+            ),
+            (
+                "x IN (SELECT g FROM generate_series(1, 3) AS g)",
+                "x IN (SELECT g FROM generate_series(1, 3) g)",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn record_set_subqueries_differing_in_call_or_columns_are_other_predicates() {
+    let canonicalizer = Canonicalizer::new(&PostgreSqlDialect {});
+    let norm = |predicate: &str| {
+        canonicalizer.normalize_sql(&format!("SELECT * FROM t WHERE {predicate}"))
+    };
+    let base = norm("x IN (SELECT r.a FROM jsonb_to_recordset($1) r(a UUID, b UUID))");
+    assert!(base.is_ok(), "{base:?}");
+    for other in [
+        "x IN (SELECT r.a FROM jsonb_to_recordset($2) r(a UUID, b UUID))",
+        "x IN (SELECT r.a FROM json_to_recordset($1) r(a UUID, b UUID))",
+        "x IN (SELECT r.a FROM jsonb_to_recordset($1) r(a TEXT, b UUID))",
+        "x IN (SELECT r.a FROM jsonb_to_recordset($1) r(b UUID, a UUID))",
+        "x IN (SELECT r.a FROM jsonb_to_recordset($1) r(a UUID))",
+        "x IN (SELECT r.a FROM jsonb_to_recordset($1) r(a, b))",
+    ] {
+        assert_ne!(base, norm(other), "{other}");
+    }
+}
+
+#[test]
+fn a_record_set_subquery_refuses_a_non_expression_argument() {
+    assert_unsupported(
+        &PostgreSqlDialect {},
+        &["x IN (SELECT r.a FROM f(*) r(a INT))"],
+    );
+}
+
 #[test]
 fn subquery_index_directives_are_refused() {
     for (dialect, directives) in [
@@ -1865,7 +1924,6 @@ fn subqueries_outside_the_served_shape_are_refused() {
             "x IN (SELECT DISTINCT a FROM u)",
             "x IN (SELECT a AS b FROM u)",
             "x IN (SELECT a FROM u AS v (b))",
-            "x IN (SELECT a FROM generate_series(1, 3))",
             "x IN (SELECT a FROM u TABLESAMPLE BERNOULLI (10))",
             "x IN (SELECT a FROM u JOIN v ON u.a = v.a)",
             "x IN (SELECT a FROM u UNION SELECT a FROM v)",
