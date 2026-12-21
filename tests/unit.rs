@@ -208,11 +208,31 @@ fn record_set_subqueries_differing_in_call_or_columns_are_other_predicates() {
 }
 
 #[test]
-fn a_record_set_subquery_refuses_a_non_expression_argument() {
-    assert_unsupported(
-        &PostgreSqlDialect {},
-        &["x IN (SELECT r.a FROM f(*) r(a INT))"],
-    );
+fn record_set_subqueries_without_a_canonical_spelling_are_refused() {
+    for (dialect, predicate, reason) in [
+        (
+            &PostgreSqlDialect {} as &dyn Dialect,
+            "x IN (SELECT r.a FROM f(*) r(a INT))",
+            "a wildcard function argument is not supported in a predicate",
+        ),
+        (
+            &ClickHouseDialect {},
+            "x IN (SELECT a FROM f(1, SETTINGS s = 1))",
+            "a table option in a subquery is not supported",
+        ),
+        (
+            &GenericDialect {},
+            "x IN (SELECT r.a FROM f() r(box INT))",
+            "Name box reads as a keyword out of its place",
+        ),
+    ] {
+        assert_eq!(
+            Canonicalizer::new(dialect)
+                .normalize_sql(&format!("SELECT * FROM t WHERE {predicate}")),
+            Err(CanonicalizeError::Unsupported(reason.to_string())),
+            "{dialect:?} {predicate}"
+        );
+    }
 }
 
 #[test]
