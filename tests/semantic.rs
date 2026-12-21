@@ -1772,6 +1772,12 @@ fn proved_row_subquery_comparisons_match_postgresql_deparse() {
             "(CAST(kind AS TEXT) COLLATE \"C\", n) IN (SELECT s, i FROM t)",
         ),
         (
+            "(org, kind) IN (SELECT r.org, r.kind FROM jsonb_to_recordset(j) AS r(org UUID, kind TEXT))",
+            &[None, to_text.clone()],
+            "((org, (kind)::text) IN ( SELECT r.org, r.kind FROM jsonb_to_recordset(j) r(org uuid, kind text)))",
+            "(org, CAST(kind AS TEXT)) IN (SELECT r.org, r.kind FROM jsonb_to_recordset(j) r(org UUID, kind TEXT))",
+        ),
+        (
             "i > 0 AND ((kind, n)) IN (SELECT s, i FROM t)",
             &[Some(cast(&text)), None],
             "((i > 0) AND (((kind)::text, n) IN ( SELECT s, i FROM t)))",
